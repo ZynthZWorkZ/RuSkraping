@@ -450,6 +450,60 @@ public class PeerConnection : IDisposable
     }
 
     /// <summary>
+    /// Sends a batch of Cancel messages to the peer in a single TCP write.
+    /// Used by endgame mode to cancel duplicate requests when a block arrives from another peer.
+    /// </summary>
+    public async Task SendCancelBatchAsync(List<(int PieceIndex, int BlockOffset, int BlockLength)> cancels)
+    {
+        if (cancels.Count == 0) return;
+
+        if (!IsConnected || _stream == null)
+            return; // Silently skip — cancel is best-effort
+
+        await _sendLock.WaitAsync();
+        try
+        {
+            if (!IsConnected || _stream == null) return;
+
+            // Wire format per cancel: [4-byte length prefix (=13)] [1-byte type (=8)] [4-byte index] [4-byte begin] [4-byte length]
+            const int bytesPerCancel = 17;
+            var buffer = new byte[cancels.Count * bytesPerCancel];
+
+            for (int i = 0; i < cancels.Count; i++)
+            {
+                int off = i * bytesPerCancel;
+                var (pieceIndex, blockOffset, blockLength) = cancels[i];
+
+                buffer[off + 0] = 0; buffer[off + 1] = 0; buffer[off + 2] = 0; buffer[off + 3] = 13;
+                buffer[off + 4] = 8; // Cancel message type
+
+                buffer[off + 5]  = (byte)(pieceIndex >> 24);
+                buffer[off + 6]  = (byte)(pieceIndex >> 16);
+                buffer[off + 7]  = (byte)(pieceIndex >> 8);
+                buffer[off + 8]  = (byte)pieceIndex;
+
+                buffer[off + 9]  = (byte)(blockOffset >> 24);
+                buffer[off + 10] = (byte)(blockOffset >> 16);
+                buffer[off + 11] = (byte)(blockOffset >> 8);
+                buffer[off + 12] = (byte)blockOffset;
+
+                buffer[off + 13] = (byte)(blockLength >> 24);
+                buffer[off + 14] = (byte)(blockLength >> 16);
+                buffer[off + 15] = (byte)(blockLength >> 8);
+                buffer[off + 16] = (byte)blockLength;
+            }
+
+            await _stream.WriteAsync(buffer, 0, buffer.Length);
+            await _stream.FlushAsync();
+        }
+        catch { /* Cancel is best-effort — ignore failures */ }
+        finally
+        {
+            _sendLock.Release();
+        }
+    }
+
+    /// <summary>
     /// Thread-safe disconnect. Only the first caller does the actual cleanup.
     /// </summary>
     public void Disconnect()

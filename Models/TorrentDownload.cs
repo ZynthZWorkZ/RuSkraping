@@ -26,6 +26,7 @@ public class TorrentDownload : INotifyPropertyChanged
     private DateTime _addedDate = DateTime.Now;
     private TimeSpan _eta = TimeSpan.Zero;
     private double _ratio;
+    private int _queuePosition;
 
     public string Name
     {
@@ -136,12 +137,21 @@ public class TorrentDownload : INotifyPropertyChanged
         set { _ratio = value; OnPropertyChanged(nameof(Ratio)); OnPropertyChanged(nameof(RatioFormatted)); }
     }
 
+    public int QueuePosition
+    {
+        get => _queuePosition;
+        set { _queuePosition = value; OnPropertyChanged(nameof(QueuePosition)); OnPropertyChanged(nameof(QueuePositionText)); OnPropertyChanged(nameof(StateText)); }
+    }
+
     // Formatted properties for UI
+    public string QueuePositionText => QueuePosition > 0 ? $"#{QueuePosition}" : "";
     public string TotalSizeFormatted => FormatBytes(TotalSize);
     public string DownloadedFormatted => FormatBytes(Downloaded);
     public string UploadedFormatted => FormatBytes(Uploaded);
     public string ProgressFormatted => $"{Progress:F2}%";
-    public string StateText => State.ToString();
+    public string StateText => State == TorrentState.QueuedForDownload && QueuePosition > 0
+        ? $"Queued #{QueuePosition}"
+        : State.ToString();
     public string DownloadSpeedFormatted => $"{FormatBytes(DownloadSpeed)}/s";
     public string UploadSpeedFormatted => $"{FormatBytes(UploadSpeed)}/s";
     public string PeersText => $"{PeersConnected}/{PeersTotal}";

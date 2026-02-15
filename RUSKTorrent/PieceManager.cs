@@ -200,6 +200,92 @@ public class PieceManager
             return _havePieces.Clone();
         }
     }
+
+    // ═══════════════════════════════════════════════════════
+    //  ENDGAME MODE
+    // ═══════════════════════════════════════════════════════
+
+    /// <summary>
+    /// Endgame threshold: activate when remaining pieces are ≤ 1% of total (minimum 1).
+    /// </summary>
+    private int EndgameThreshold => Math.Max(1, Pieces.Count / 100);
+
+    /// <summary>
+    /// Returns true when endgame mode should be active.
+    /// Endgame activates when the number of remaining (not completed) pieces ≤ 1% of total.
+    /// </summary>
+    public bool IsEndgameMode
+    {
+        get
+        {
+            lock (_lock)
+            {
+                int remaining = Pieces.Count - _havePieces.CountSetBits();
+                return remaining > 0 && remaining <= EndgameThreshold;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Number of pieces still not completed.
+    /// </summary>
+    public int RemainingPiecesCount
+    {
+        get { lock (_lock) { return Pieces.Count - _havePieces.CountSetBits(); } }
+    }
+
+    /// <summary>
+    /// Gets all incomplete pieces (for endgame mode — all peers should request all of these).
+    /// Ignores reservations since endgame broadcasts to everyone.
+    /// </summary>
+    public List<Piece> GetEndgamePieces()
+    {
+        lock (_lock)
+        {
+            var result = new List<Piece>();
+            for (int i = 0; i < Pieces.Count; i++)
+            {
+                if (!_havePieces.HasPiece(i) && !Pieces[i].IsVerified)
+                    result.Add(Pieces[i]);
+            }
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// In endgame mode, reserve a piece even if it's already reserved by another worker.
+    /// Returns null only if the peer has no incomplete pieces at all.
+    /// </summary>
+    public Piece? ReservePieceEndgame(BitField peerBitfield)
+    {
+        lock (_lock)
+        {
+            // Prefer unreserved pieces first
+            for (int i = 0; i < Pieces.Count; i++)
+            {
+                if (peerBitfield.HasPiece(i)
+                    && !_havePieces.HasPiece(i)
+                    && !_reservedPieces.Contains(i)
+                    && !Pieces[i].IsVerified)
+                {
+                    _reservedPieces.Add(i);
+                    return Pieces[i];
+                }
+            }
+
+            // Endgame: allow double-reservation of already-reserved pieces
+            for (int i = 0; i < Pieces.Count; i++)
+            {
+                if (peerBitfield.HasPiece(i)
+                    && !_havePieces.HasPiece(i)
+                    && !Pieces[i].IsVerified)
+                {
+                    return Pieces[i];
+                }
+            }
+            return null;
+        }
+    }
 }
 
 /// <summary>

@@ -24,6 +24,21 @@ public class TorrentEngine : IDisposable
     private int _listenPort = 6881;
     private bool _disposed;
 
+    // ═══ Queue system ═══════════════════════════════════════
+    private readonly List<TorrentDownload> _downloadQueue = new();
+    private readonly object _queueLock = new();
+    private int _maxConcurrentDownloads = 2;
+
+    /// <summary>
+    /// Maximum number of torrents downloading at the same time.
+    /// When a download finishes/stops, the next queued torrent starts automatically.
+    /// </summary>
+    public int MaxConcurrentDownloads
+    {
+        get => _maxConcurrentDownloads;
+        set => _maxConcurrentDownloads = Math.Max(1, value);
+    }
+
     public event EventHandler<TorrentDownload>? TorrentAdded;
     public event EventHandler<TorrentDownload>? TorrentRemoved;
     public event EventHandler<TorrentDownload>? TorrentUpdated;
@@ -122,7 +137,50 @@ public class TorrentEngine : IDisposable
     }
 
     /// <summary>
-    /// Add a torrent from a .torrent file
+    /// Parse a .torrent file and return the metadata without adding the torrent.
+    /// Used by the preview window to display details before the user confirms.
+    /// </summary>
+    public async Task<TorrentMetadata> ParseTorrentFileAsync(string filePath)
+    {
+        if (!File.Exists(filePath))
+            throw new FileNotFoundException("Torrent file not found", filePath);
+
+        byte[] torrentData = await File.ReadAllBytesAsync(filePath);
+        var metadata = TorrentMetadata.Parse(torrentData);
+
+        // Enrich with public trackers if needed
+        if (metadata.Trackers.Count < 5)
+        {
+            ErrorLogger.LogMessage($"[TorrentEngine] Torrent has only {metadata.Trackers.Count} trackers, adding public tracker fallbacks", "INFO");
+            var publicTrackers = PublicTrackers.GetPublicTrackers();
+            foreach (var tracker in publicTrackers)
+            {
+                if (!metadata.Trackers.Contains(tracker))
+                    metadata.Trackers.Add(tracker);
+            }
+            ErrorLogger.LogMessage($"[TorrentEngine] Total trackers after adding fallbacks: {metadata.Trackers.Count}", "INFO");
+        }
+
+        return metadata;
+    }
+
+    /// <summary>
+    /// Add a torrent from already-parsed metadata with a user-chosen save path.
+    /// Called after the user confirms the preview dialog.
+    /// </summary>
+    public Task<TorrentDownload> AddTorrentFromMetadataAsync(TorrentMetadata metadata, string savePath)
+    {
+        var torrent = CreateTorrentFromMetadata(metadata, "preview");
+        torrent.SavePath = savePath;
+
+        _activeTorrents.Add(torrent);
+        TorrentAdded?.Invoke(this, torrent);
+
+        return Task.FromResult(torrent);
+    }
+
+    /// <summary>
+    /// Add a torrent from a .torrent file (legacy — adds immediately without preview).
     /// </summary>
     public async Task<TorrentDownload> AddTorrentFromFileAsync(string filePath)
     {
@@ -224,7 +282,9 @@ public class TorrentEngine : IDisposable
     }
 
     /// <summary>
-    /// Start downloading a torrent
+    /// Start or enqueue a torrent for downloading.
+    /// If there's room in the concurrent download slots, starts immediately.
+    /// Otherwise, the torrent is queued and will start automatically when a slot opens.
     /// </summary>
     public async Task StartTorrentAsync(TorrentDownload torrent)
     {
@@ -232,9 +292,54 @@ public class TorrentEngine : IDisposable
             throw new InvalidOperationException("Torrent not found in engine");
 
         if (_torrentContexts.ContainsKey(torrent.InfoHash))
-            return; // Already started
+            return; // Already downloading
 
+        // Check if we can start immediately or need to queue
+        lock (_queueLock)
+        {
+            // Remove from queue if already in it (re-start scenario)
+            _downloadQueue.Remove(torrent);
+
+            int activeDownloads = _torrentContexts.Count;
+            if (activeDownloads >= _maxConcurrentDownloads)
+            {
+                // Queue it
+                _downloadQueue.Add(torrent);
+                torrent.State = TorrentState.QueuedForDownload;
+                torrent.QueuePosition = _downloadQueue.IndexOf(torrent) + 1;
+                ErrorLogger.LogMessage($"[TorrentEngine] Queued: {torrent.Name} (position #{torrent.QueuePosition}, {activeDownloads} active)", "INFO");
+                TorrentUpdated?.Invoke(this, torrent);
+                UpdateQueuePositions();
+                return;
+            }
+        }
+
+        // Start immediately
+        await StartTorrentInternalAsync(torrent);
+    }
+
+    /// <summary>
+    /// Start all stopped / queued torrents. They'll be queued and processed in order.
+    /// </summary>
+    public async Task StartAllTorrentsAsync()
+    {
+        var toStart = _activeTorrents
+            .Where(t => t.State == TorrentState.Stopped || t.State == TorrentState.Paused || t.State == TorrentState.Error)
+            .ToList();
+
+        foreach (var torrent in toStart)
+        {
+            await StartTorrentAsync(torrent);
+        }
+    }
+
+    /// <summary>
+    /// Internal: actually begin downloading a torrent (no queue check).
+    /// </summary>
+    private async Task StartTorrentInternalAsync(TorrentDownload torrent)
+    {
         torrent.State = TorrentState.Downloading;
+        torrent.QueuePosition = 0;
         TorrentUpdated?.Invoke(this, torrent);
 
         var metadata = torrent.Metadata;
@@ -242,10 +347,10 @@ public class TorrentEngine : IDisposable
         {
             torrent.State = TorrentState.Error;
             TorrentUpdated?.Invoke(this, torrent);
+            ProcessQueue(); // Slot freed — process queue
             return;
         }
 
-        // Create download context
         var context = new TorrentContext
         {
             Torrent = torrent,
@@ -261,6 +366,8 @@ public class TorrentEngine : IDisposable
             _torrentContexts[torrent.InfoHash] = context;
         }
 
+        ErrorLogger.LogMessage($"[TorrentEngine] Starting download: {torrent.Name} (slot {_torrentContexts.Count}/{_maxConcurrentDownloads})", "INFO");
+
         // Start download in background — fully observed
         _ = DownloadTorrentSafeAsync(context);
 
@@ -269,6 +376,7 @@ public class TorrentEngine : IDisposable
 
     /// <summary>
     /// Safe wrapper — catches everything so the task never faults unobserved.
+    /// On completion (success, error, cancel), processes the queue to start the next torrent.
     /// </summary>
     private async Task DownloadTorrentSafeAsync(TorrentContext context)
     {
@@ -278,9 +386,55 @@ public class TorrentEngine : IDisposable
         }
         catch (Exception ex)
         {
-            // Already handled inside DownloadTorrentAsync, but just in case
             if (ex is not OperationCanceledException)
                 ErrorLogger.LogMessage($"[TorrentEngine] Unhandled download error for {context.Torrent.Name}: {ex.Message}", "ERROR");
+        }
+        finally
+        {
+            // Download finished (success/error/cancel) — process queue
+            ProcessQueue();
+        }
+    }
+
+    /// <summary>
+    /// Processes the download queue: starts the next queued torrent if a slot is free.
+    /// </summary>
+    private void ProcessQueue()
+    {
+        TorrentDownload? nextTorrent = null;
+        lock (_queueLock)
+        {
+            int activeDownloads = _torrentContexts.Count(kv =>
+            {
+                // Only count contexts that are still actively downloading
+                var t = kv.Value.Torrent;
+                return t.State == TorrentState.Downloading;
+            });
+
+            if (activeDownloads < _maxConcurrentDownloads && _downloadQueue.Count > 0)
+            {
+                nextTorrent = _downloadQueue[0];
+                _downloadQueue.RemoveAt(0);
+                UpdateQueuePositions();
+            }
+        }
+
+        if (nextTorrent != null)
+        {
+            ErrorLogger.LogMessage($"[TorrentEngine] Queue: starting next torrent: {nextTorrent.Name}", "INFO");
+            _ = StartTorrentInternalAsync(nextTorrent);
+        }
+    }
+
+    /// <summary>
+    /// Updates the QueuePosition property on all queued torrents.
+    /// Must be called inside _queueLock.
+    /// </summary>
+    private void UpdateQueuePositions()
+    {
+        for (int i = 0; i < _downloadQueue.Count; i++)
+        {
+            _downloadQueue[i].QueuePosition = i + 1;
         }
     }
 
@@ -292,6 +446,13 @@ public class TorrentEngine : IDisposable
         if (!_activeTorrents.Contains(torrent))
             throw new InvalidOperationException("Torrent not found in engine");
 
+        // Remove from queue if queued
+        lock (_queueLock)
+        {
+            _downloadQueue.Remove(torrent);
+            UpdateQueuePositions();
+        }
+
         if (_torrentContexts.TryGetValue(torrent.InfoHash, out var context))
         {
             context.CancellationTokenSource?.Cancel();
@@ -302,7 +463,9 @@ public class TorrentEngine : IDisposable
         }
 
         torrent.State = TorrentState.Paused;
+        torrent.QueuePosition = 0;
         TorrentUpdated?.Invoke(this, torrent);
+        ProcessQueue(); // Slot freed — process queue
         return Task.CompletedTask;
     }
 
@@ -313,6 +476,13 @@ public class TorrentEngine : IDisposable
     {
         if (!_activeTorrents.Contains(torrent))
             throw new InvalidOperationException("Torrent not found in engine");
+
+        // Remove from queue if queued
+        lock (_queueLock)
+        {
+            _downloadQueue.Remove(torrent);
+            UpdateQueuePositions();
+        }
 
         if (_torrentContexts.TryGetValue(torrent.InfoHash, out var context))
         {
@@ -335,7 +505,9 @@ public class TorrentEngine : IDisposable
         }
 
         torrent.State = TorrentState.Stopped;
+        torrent.QueuePosition = 0;
         TorrentUpdated?.Invoke(this, torrent);
+        ProcessQueue(); // Slot freed — process queue
         return Task.CompletedTask;
     }
 
@@ -357,19 +529,15 @@ public class TorrentEngine : IDisposable
 
     private TorrentDownload CreateTorrentFromMetadata(TorrentMetadata metadata, string source)
     {
-        // Add public trackers as fallback if the torrent has limited trackers
+        // Enrich with public trackers if not already done
         if (metadata.Trackers.Count < 5)
         {
-            ErrorLogger.LogMessage($"[TorrentEngine] Torrent has only {metadata.Trackers.Count} trackers, adding public tracker fallbacks", "INFO");
-            
             var publicTrackers = PublicTrackers.GetPublicTrackers();
             foreach (var tracker in publicTrackers)
             {
                 if (!metadata.Trackers.Contains(tracker))
                     metadata.Trackers.Add(tracker);
             }
-            
-            ErrorLogger.LogMessage($"[TorrentEngine] Total trackers after adding fallbacks: {metadata.Trackers.Count}", "INFO");
         }
         
         var torrent = new TorrentDownload
@@ -431,6 +599,7 @@ public class TorrentEngine : IDisposable
     private const int BLOCK_TIMEOUT_SEC   = 15;   // Re-request a block after this
     private const int PIECE_TIMEOUT_SEC   = 60;   // Abandon a piece after this
     private const int PROGRESS_INTERVAL_MS = 3000; // Log progress every N ms
+    private const int ENDGAME_PIPELINE    = 5;     // Smaller pipeline in endgame (less spam)
 
     private async Task DownloadTorrentAsync(TorrentContext context)
     {
@@ -577,8 +746,9 @@ public class TorrentEngine : IDisposable
                 torrent.Downloaded = currentBytes;
                 torrent.Progress = context.PieceManager.GetProgress();
 
+                string modeTag = context.PieceManager.IsEndgameMode ? " 🏁ENDGAME" : "";
                 ErrorLogger.LogMessage(
-                    $"[TorrentEngine] ⚡ {torrent.Progress:F1}% | " +
+                    $"[TorrentEngine] ⚡ {torrent.Progress:F1}%{modeTag} | " +
                     $"{completedPieces}/{context.PieceManager.Pieces.Count} pieces | " +
                     $"{FormatBytes(currentBytes)}/{FormatBytes(torrent.TotalSize)} | " +
                     $"{FormatSpeed(speed)} | " +
@@ -650,6 +820,7 @@ public class TorrentEngine : IDisposable
     /// <summary>
     /// Per-peer download worker: picks pieces, pipelines block requests, verifies & writes.
     /// Runs until the peer disconnects, chokes us, or the download completes.
+    /// Automatically switches to endgame mode when remaining pieces ≤ 1%.
     /// </summary>
     private async Task PeerDownloadWorkerAsync(
         TorrentContext context, PeerConnection peer, CancellationToken ct)
@@ -664,22 +835,43 @@ public class TorrentEngine : IDisposable
             && !context.PieceManager!.IsComplete
             && !ct.IsCancellationRequested)
         {
+            bool endgame = context.PieceManager.IsEndgameMode;
+
             // 1. Reserve a piece for this peer
-            var piece = context.PieceManager.ReservePiece(
-                peer.PeerBitfield ?? new BitField(0));
+            Piece? piece;
+            if (endgame)
+            {
+                // Endgame: allow duplicate reservations across peers
+                piece = context.PieceManager.ReservePieceEndgame(
+                    peer.PeerBitfield ?? new BitField(0));
+            }
+            else
+            {
+                piece = context.PieceManager.ReservePiece(
+                    peer.PeerBitfield ?? new BitField(0));
+            }
 
             if (piece == null)
             {
-                // No unreserved pieces that this peer has — wait and re-check
+                // No pieces this peer has — wait and re-check
                 await Task.Delay(500, ct);
                 continue;
             }
 
+            if (endgame && !context.EndgameLogged)
+            {
+                context.EndgameLogged = true;
+                ErrorLogger.LogMessage(
+                    $"[TorrentEngine] 🏁 ENDGAME MODE activated! {context.PieceManager.RemainingPiecesCount} pieces remaining", "INFO");
+            }
+
             bool success = false;
+            bool isEndgamePiece = endgame;
             try
             {
                 // 2. Pipeline all block requests for this piece
-                success = await DownloadPiecePipelinedAsync(peer, piece, ct);
+                int pipelineDepth = endgame ? ENDGAME_PIPELINE : PIPELINE_DEPTH;
+                success = await DownloadPiecePipelinedAsync(peer, piece, ct, pipelineDepth);
             }
             catch (Exception ex) when (
                 ex is InvalidOperationException
@@ -690,16 +882,29 @@ public class TorrentEngine : IDisposable
                 success = false;
             }
 
+            // If piece was already completed by another peer (endgame), skip
+            if (piece.IsVerified)
+            {
+                continue;
+            }
+
             if (!success)
             {
-                piece.Reset();
-                context.PieceManager.ReleasePiece(piece.Index);
+                if (!isEndgamePiece)
+                {
+                    piece.Reset();
+                    context.PieceManager.ReleasePiece(piece.Index);
+                }
                 if (!peer.IsConnected || peer.PeerChoking)
                     break; // Peer died or choked — exit worker
                 continue;  // Pick another piece
             }
 
             // 3. Verify SHA-1 hash
+            // Double-check it wasn't already verified by another endgame worker
+            if (piece.IsVerified)
+                continue;
+
             if (piece.Verify())
             {
                 byte[] data = piece.GetPieceData();
@@ -709,13 +914,20 @@ public class TorrentEngine : IDisposable
 
                 // Free block memory now that piece is written to disk
                 piece.FreeBlockData();
+
+                // Endgame: cancel duplicate requests for this piece on all other peers
+                if (isEndgamePiece)
+                {
+                    await CancelDuplicateRequestsAsync(context, peer, piece);
+                }
             }
             else
             {
                 ErrorLogger.LogMessage(
                     $"[Worker {tag}] Piece {piece.Index} FAILED hash check, releasing", "WARN");
                 piece.Reset();
-                context.PieceManager.ReleasePiece(piece.Index);
+                if (!isEndgamePiece)
+                    context.PieceManager.ReleasePiece(piece.Index);
             }
         }
 
@@ -725,16 +937,46 @@ public class TorrentEngine : IDisposable
     }
 
     /// <summary>
+    /// Endgame mode: Cancel outstanding requests for a completed piece on all other peers.
+    /// This prevents wasting bandwidth on blocks we already have.
+    /// </summary>
+    private async Task CancelDuplicateRequestsAsync(TorrentContext context, PeerConnection completedBy, Piece piece)
+    {
+        List<PeerConnection> otherPeers;
+        lock (context.PeerLock)
+        {
+            otherPeers = context.Peers
+                .Where(p => p != completedBy && p.IsConnected)
+                .ToList();
+        }
+
+        if (otherPeers.Count == 0) return;
+
+        // Build cancel list for all blocks in this piece
+        var cancels = piece.Blocks
+            .Select(b => (piece.Index, (int)b.Offset, b.Length))
+            .ToList();
+
+        ErrorLogger.LogMessage(
+            $"[Endgame] Cancelling {cancels.Count} blocks of piece {piece.Index} on {otherPeers.Count} other peers", "INFO");
+
+        var cancelTasks = otherPeers.Select(p => p.SendCancelBatchAsync(cancels));
+        try { await Task.WhenAll(cancelTasks); } catch { /* best-effort */ }
+    }
+
+    /// <summary>
     /// Downloads all blocks for a single piece using aggressive pipelining.
-    /// Keeps up to PIPELINE_DEPTH requests in-flight at all times, refilling
-    /// the pipeline as responses arrive. Uses batch sending for efficiency.
+    /// Keeps up to the specified pipeline depth requests in-flight at all times,
+    /// refilling the pipeline as responses arrive. Uses batch sending for efficiency.
+    /// In endgame mode, also checks if the piece was already completed by another peer.
     /// </summary>
     private async Task<bool> DownloadPiecePipelinedAsync(
-        PeerConnection peer, Piece piece, CancellationToken ct)
+        PeerConnection peer, Piece piece, CancellationToken ct, int pipelineDepth = PIPELINE_DEPTH)
     {
         var startTime = DateTime.UtcNow;
 
-        while (!piece.IsComplete && peer.IsConnected && !peer.PeerChoking && !ct.IsCancellationRequested)
+        while (!piece.IsComplete && !piece.IsVerified
+            && peer.IsConnected && !peer.PeerChoking && !ct.IsCancellationRequested)
         {
             // Check piece-level timeout
             if ((DateTime.UtcNow - startTime).TotalSeconds > PIECE_TIMEOUT_SEC)
@@ -759,8 +1001,8 @@ public class TorrentEngine : IDisposable
                 }
             }
 
-            // Fill the pipeline up to PIPELINE_DEPTH
-            int slotsAvailable = PIPELINE_DEPTH - inFlight;
+            // Fill the pipeline up to depth
+            int slotsAvailable = pipelineDepth - inFlight;
             if (slotsAvailable > 0)
             {
                 var batch = new List<(int, int, int)>();
@@ -776,13 +1018,12 @@ public class TorrentEngine : IDisposable
 
                 if (batch.Count > 0)
                 {
-                    // Send all requests in a single TCP write
                     await peer.SendRequestBatchAsync(batch);
                 }
             }
 
             // Brief wait to avoid busy-spinning
-            if (!piece.IsComplete)
+            if (!piece.IsComplete && !piece.IsVerified)
                 await Task.Delay(15, ct);
         }
 
@@ -1148,6 +1389,9 @@ public class TorrentEngine : IDisposable
         // Stop listener
         try { _peerListener?.Dispose(); } catch { }
 
+        // Clear download queue
+        lock (_queueLock) { _downloadQueue.Clear(); }
+
         // Stop all torrents — use try-catch on each to not lose others on failure
         foreach (var torrent in _activeTorrents.ToList())
         {
@@ -1172,6 +1416,7 @@ internal class TorrentContext
     public object PeerLock { get; } = new object();
     public SemaphoreSlim IncomingPeerSignal { get; } = new SemaphoreSlim(0);
     public CancellationTokenSource? CancellationTokenSource { get; set; }
+    public bool EndgameLogged { get; set; } // True once we've logged the endgame activation message
 }
 
 /// <summary>

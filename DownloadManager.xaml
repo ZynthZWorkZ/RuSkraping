@@ -188,6 +188,12 @@
                             <TextBlock Text="Start"/>
                         </StackPanel>
                     </Button>
+                    <Button x:Name="StartAllButton" Click="StartAllButton_Click" Margin="0,0,10,0">
+                        <StackPanel Orientation="Horizontal">
+                            <fa:FontAwesome Icon="Forward" Margin="0,0,8,0" Foreground="{StaticResource SuccessBrush}"/>
+                            <TextBlock Text="Start All"/>
+                        </StackPanel>
+                    </Button>
                     <Button x:Name="PauseButton" Click="PauseButton_Click" Margin="0,0,10,0">
                         <StackPanel Orientation="Horizontal">
                             <fa:FontAwesome Icon="Pause" Margin="0,0,8,0" Foreground="{StaticResource WarningBrush}"/>
@@ -241,7 +247,9 @@
                                     <TextBlock Text="{Binding StateText}" FontSize="12" 
                                               Foreground="{StaticResource AccentBrush}" Margin="0,0,15,0"/>
                                     <TextBlock Text="{Binding ProgressFormatted}" FontSize="12" FontWeight="Bold"
-                                              Foreground="{StaticResource SuccessBrush}"/>
+                                              Foreground="{StaticResource SuccessBrush}" Margin="0,0,10,0"/>
+                                    <TextBlock Text="{Binding TotalSizeFormatted}" FontSize="12"
+                                              Foreground="{StaticResource TextSecondaryBrush}"/>
                                 </StackPanel>
                             </Grid>
 
@@ -297,6 +305,7 @@
                     <TextBlock x:Name="StatusText" Text="Ready" Foreground="{StaticResource TextSecondaryBrush}"/>
                     
                     <StackPanel Grid.Column="1" Orientation="Horizontal">
+                        <TextBlock x:Name="QueueStatusText" Text="" Foreground="{StaticResource AccentBrush}" Margin="0,0,20,0"/>
                         <fa:FontAwesome Icon="ArrowDown" Foreground="{StaticResource SuccessBrush}" Margin="0,0,8,0"/>
                         <TextBlock x:Name="TotalDownloadSpeed" Text="0 KB/s" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,20,0"/>
                         <fa:FontAwesome Icon="ArrowUp" Foreground="{StaticResource WarningBrush}" Margin="0,0,8,0"/>

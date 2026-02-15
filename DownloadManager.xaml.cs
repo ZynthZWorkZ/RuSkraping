@@ -87,7 +87,25 @@ public partial class DownloadManager : Window
                 // The observable properties should automatically update the UI
                 StatusText.Text = $"Updated: {torrent.Name} - {torrent.StateText} - {torrent.ProgressFormatted}";
             }
+            UpdateQueueStatus();
         });
+    }
+
+    /// <summary>
+    /// Updates the queue status text in the status bar.
+    /// </summary>
+    private void UpdateQueueStatus()
+    {
+        int downloading = _torrents.Count(t => t.State == TorrentState.Downloading);
+        int queued = _torrents.Count(t => t.State == TorrentState.QueuedForDownload);
+        int seeding = _torrents.Count(t => t.State == TorrentState.Seeding);
+
+        var parts = new System.Collections.Generic.List<string>();
+        if (downloading > 0) parts.Add($"{downloading} downloading");
+        if (queued > 0) parts.Add($"{queued} queued");
+        if (seeding > 0) parts.Add($"{seeding} seeding");
+
+        QueueStatusText.Text = parts.Count > 0 ? string.Join(" | ", parts) : "";
     }
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
@@ -131,22 +149,48 @@ public partial class DownloadManager : Window
                 AddTorrentButton.IsEnabled = false;
                 StatusText.Text = "Parsing torrent file...";
 
-                // Add torrent to engine
                 ErrorLogger.LogMessage($"[DownloadManager] Loading torrent file: {openFileDialog.FileName}", "INFO");
-                var torrent = await _torrentEngine.AddTorrentFromFileAsync(openFileDialog.FileName);
-                ErrorLogger.LogMessage($"[DownloadManager] Torrent loaded successfully: {torrent.Name}", "INFO");
 
-                // Show success message with metadata
-                string message = $"✅ Torrent Loaded Successfully!\n\n" +
-                                $"Name: {torrent.Name}\n" +
-                                $"Size: {torrent.TotalSizeFormatted}\n" +
-                                $"Files: {torrent.Files.Count}\n" +
-                                $"Info Hash: {torrent.InfoHash}\n\n" +
-                                $"Ready to download! Select the torrent and click 'Start' to begin.";
+                // Step 1: Parse metadata only (don't add yet)
+                var metadata = await _torrentEngine.ParseTorrentFileAsync(openFileDialog.FileName);
+                ErrorLogger.LogMessage($"[DownloadManager] Torrent parsed: {metadata.Name} ({metadata.Files.Count} files, {FormatBytes(metadata.TotalSize)})", "INFO");
 
-                MessageBox.Show(message, "Torrent Added", MessageBoxButton.OK, MessageBoxImage.Information);
-                
-                StatusText.Text = $"Loaded: {torrent.Name}";
+                // Step 2: Determine default save path
+                string defaultSavePath;
+                try
+                {
+                    defaultSavePath = System.IO.Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                    if (!System.IO.Directory.Exists(defaultSavePath))
+                        defaultSavePath = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                }
+                catch
+                {
+                    defaultSavePath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                }
+
+                // Step 3: Show preview window
+                var preview = new TorrentPreviewWindow(metadata, defaultSavePath);
+                preview.Owner = this;
+
+                StatusText.Text = "Review torrent details...";
+
+                if (preview.ShowDialog() == true && preview.Confirmed)
+                {
+                    // Step 4: User confirmed — build save path and add
+                    string savePath = System.IO.Path.Combine(preview.ChosenSavePath, SanitizeFolderName(metadata.Name));
+                    ErrorLogger.LogMessage($"[DownloadManager] User confirmed add. Save path: {savePath}", "INFO");
+
+                    var torrent = await _torrentEngine.AddTorrentFromMetadataAsync(metadata, savePath);
+                    ErrorLogger.LogMessage($"[DownloadManager] Torrent added: {torrent.Name}", "INFO");
+
+                    StatusText.Text = $"Added: {torrent.Name} — click Start to begin downloading";
+                }
+                else
+                {
+                    ErrorLogger.LogMessage("[DownloadManager] User cancelled torrent add", "INFO");
+                    StatusText.Text = "Add torrent cancelled";
+                }
             }
             catch (Exception ex)
             {
@@ -219,59 +263,46 @@ public partial class DownloadManager : Window
                 StartButton.IsEnabled = false;
                 
                 ErrorLogger.LogMessage($"[DownloadManager] User clicked Start for torrent: {torrent.Name}", "INFO");
-                
-                // Determine initial path for dialog
-                string initialPath;
-                try
+
+                // If no save path was set (e.g. legacy add or magnet), prompt now
+                if (string.IsNullOrWhiteSpace(torrent.SavePath) || !IsPathReasonable(torrent.SavePath))
                 {
-                    // Try to use user's Downloads folder
-                    initialPath = System.IO.Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                        "Downloads"
-                    );
-                    
-                    // If Downloads doesn't exist, use Documents
-                    if (!System.IO.Directory.Exists(initialPath))
+                    string initialPath;
+                    try
                     {
-                        initialPath = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                        initialPath = System.IO.Path.Combine(
+                            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                        if (!System.IO.Directory.Exists(initialPath))
+                            initialPath = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                    }
+                    catch
+                    {
+                        initialPath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
                     }
                     
-                    ErrorLogger.LogMessage($"[DownloadManager] Initial dialog path: {initialPath}", "INFO");
-                }
-                catch
-                {
-                    // Fallback to user profile
-                    initialPath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                }
-                
-                // Ask user where to save the torrent
-                var folderDialog = new System.Windows.Forms.FolderBrowserDialog
-                {
-                    Description = $"Choose where to save: {torrent.Name}",
-                    ShowNewFolderButton = true,
-                    SelectedPath = initialPath
-                };
+                    var folderDialog = new System.Windows.Forms.FolderBrowserDialog
+                    {
+                        Description = $"Choose where to save: {torrent.Name}",
+                        ShowNewFolderButton = true,
+                        SelectedPath = initialPath
+                    };
 
-                ErrorLogger.LogMessage($"[DownloadManager] Showing folder browser dialog...", "INFO");
-                var dialogResult = folderDialog.ShowDialog();
-                
-                if (dialogResult != System.Windows.Forms.DialogResult.OK)
-                {
-                    ErrorLogger.LogMessage($"[DownloadManager] User cancelled save location dialog", "INFO");
-                    StatusText.Text = "Download cancelled - no save location selected";
-                    return;
+                    ErrorLogger.LogMessage($"[DownloadManager] Showing folder browser dialog...", "INFO");
+                    var dialogResult = folderDialog.ShowDialog();
+                    
+                    if (dialogResult != System.Windows.Forms.DialogResult.OK)
+                    {
+                        ErrorLogger.LogMessage("[DownloadManager] User cancelled save location dialog", "INFO");
+                        StatusText.Text = "Download cancelled - no save location selected";
+                        return;
+                    }
+
+                    string savePath = System.IO.Path.Combine(folderDialog.SelectedPath, SanitizeFolderName(torrent.Name));
+                    torrent.SavePath = savePath;
+                    ErrorLogger.LogMessage($"[DownloadManager] Save path set: {savePath}", "INFO");
                 }
 
-                // Update save path
-                string selectedPath = folderDialog.SelectedPath;
-                ErrorLogger.LogMessage($"[DownloadManager] User selected save path: {selectedPath}", "INFO");
-                
-                // Create subdirectory for the torrent if it doesn't exist
-                string savePath = System.IO.Path.Combine(selectedPath, SanitizeFolderName(torrent.Name));
-                torrent.SavePath = savePath;
-                
-                ErrorLogger.LogMessage($"[DownloadManager] Final save path: {savePath}", "INFO");
-                
+                ErrorLogger.LogMessage($"[DownloadManager] Starting download to: {torrent.SavePath}", "INFO");
                 StatusText.Text = $"Starting download: {torrent.Name}...";
                 await _torrentEngine.StartTorrentAsync(torrent);
                 StatusText.Text = $"Downloading: {torrent.Name}";
@@ -293,6 +324,81 @@ public partial class DownloadManager : Window
             MessageBox.Show("Please select a torrent first.", "No Selection", 
                 MessageBoxButton.OK, MessageBoxImage.Information);
         }
+    }
+
+    private async void StartAllButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            StartAllButton.IsEnabled = false;
+            StatusText.Text = "Starting all torrents...";
+            ErrorLogger.LogMessage("[DownloadManager] User clicked Start All", "INFO");
+
+            // Prompt for a common save location for any torrents that don't have a save path yet
+            var torrentsNeedingPath = _torrents
+                .Where(t => (t.State == TorrentState.Stopped || t.State == TorrentState.Paused || t.State == TorrentState.Error)
+                    && (string.IsNullOrWhiteSpace(t.SavePath) || !IsPathReasonable(t.SavePath)))
+                .ToList();
+
+            if (torrentsNeedingPath.Count > 0)
+            {
+                string initialPath;
+                try
+                {
+                    initialPath = System.IO.Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                    if (!System.IO.Directory.Exists(initialPath))
+                        initialPath = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                }
+                catch
+                {
+                    initialPath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                }
+
+                var folderDialog = new System.Windows.Forms.FolderBrowserDialog
+                {
+                    Description = $"Choose base download folder for {torrentsNeedingPath.Count} torrent(s)",
+                    ShowNewFolderButton = true,
+                    SelectedPath = initialPath
+                };
+
+                if (folderDialog.ShowDialog() != System.Windows.Forms.DialogResult.OK)
+                {
+                    StatusText.Text = "Start All cancelled";
+                    return;
+                }
+
+                foreach (var t in torrentsNeedingPath)
+                {
+                    t.SavePath = System.IO.Path.Combine(folderDialog.SelectedPath, SanitizeFolderName(t.Name));
+                }
+            }
+
+            await _torrentEngine.StartAllTorrentsAsync();
+            StatusText.Text = "All torrents started / queued";
+            UpdateQueueStatus();
+        }
+        catch (Exception ex)
+        {
+            ErrorLogger.LogException(ex, "[DownloadManager] StartAllButton_Click");
+            MessageBox.Show($"Failed to start all torrents:\n\n{ex.Message}", "Error",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            StartAllButton.IsEnabled = true;
+        }
+    }
+
+    /// <summary>
+    /// Returns true if the path looks reasonable (not the internal default placeholder).
+    /// </summary>
+    private static bool IsPathReasonable(string path)
+    {
+        // If the path contains the %APPDATA% RuSkraping default, it's the placeholder — prompt the user
+        return !string.IsNullOrEmpty(path) 
+            && !path.Contains("RuSkraping", StringComparison.OrdinalIgnoreCase)
+            || path.Contains("Downloads", StringComparison.OrdinalIgnoreCase);
     }
 
     private string SanitizeFolderName(string name)
@@ -424,7 +530,7 @@ public partial class DownloadManager : Window
     }
 
     /// <summary>
-    /// Public method to add torrent from URL
+    /// Public method to add torrent from URL — shows preview before adding.
     /// </summary>
     public async void AddTorrentFromUrl(string downloadUrl)
     {
@@ -437,9 +543,46 @@ public partial class DownloadManager : Window
             var torrentData = await httpClient.GetByteArrayAsync(downloadUrl);
             
             StatusText.Text = "Parsing torrent file...";
-            var torrent = await _torrentEngine.AddTorrentFromBytesAsync(torrentData, downloadUrl);
-            
-            StatusText.Text = $"Loaded torrent: {torrent.Name}";
+            var metadata = RUSKTorrent.TorrentMetadata.Parse(torrentData);
+
+            // Enrich with public trackers
+            if (metadata.Trackers.Count < 5)
+            {
+                var publicTrackers = RUSKTorrent.PublicTrackers.GetPublicTrackers();
+                foreach (var tracker in publicTrackers)
+                    if (!metadata.Trackers.Contains(tracker))
+                        metadata.Trackers.Add(tracker);
+            }
+
+            // Default save path
+            string defaultSavePath;
+            try
+            {
+                defaultSavePath = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                if (!System.IO.Directory.Exists(defaultSavePath))
+                    defaultSavePath = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            }
+            catch
+            {
+                defaultSavePath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            }
+
+            // Show preview
+            var preview = new TorrentPreviewWindow(metadata, defaultSavePath);
+            preview.Owner = this;
+            StatusText.Text = "Review torrent details...";
+
+            if (preview.ShowDialog() == true && preview.Confirmed)
+            {
+                string savePath = System.IO.Path.Combine(preview.ChosenSavePath, SanitizeFolderName(metadata.Name));
+                var torrent = await _torrentEngine.AddTorrentFromMetadataAsync(metadata, savePath);
+                StatusText.Text = $"Added: {torrent.Name} — click Start to begin downloading";
+            }
+            else
+            {
+                StatusText.Text = "Add torrent cancelled";
+            }
         }
         catch (Exception ex)
         {
@@ -447,5 +590,18 @@ public partial class DownloadManager : Window
                 MessageBoxButton.OK, MessageBoxImage.Error);
             StatusText.Text = "Failed to load torrent";
         }
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        string[] sizes = { "B", "KB", "MB", "GB", "TB" };
+        double len = bytes;
+        int order = 0;
+        while (len >= 1024 && order < sizes.Length - 1)
+        {
+            order++;
+            len /= 1024;
+        }
+        return $"{len:0.##} {sizes[order]}";
     }
 }
