@@ -7,16 +7,18 @@ namespace RuSkraping.RUSKTorrent;
 /// <summary>
 /// Manages all pieces for a torrent download.
 /// Tracks progress, verifies hashes, and coordinates piece requests.
+/// Supports piece reservation for safe multi-peer parallel downloading.
 /// </summary>
 public class PieceManager
 {
     public List<Piece> Pieces { get; }
     public long TotalSize { get; }
     public int PieceLength { get; }
-    public bool IsComplete => Pieces.All(p => p.IsVerified);
+    public bool IsComplete => CompletedPiecesCount == Pieces.Count;
     
     private readonly object _lock = new object();
     private readonly BitField _havePieces;
+    private readonly HashSet<int> _reservedPieces = new();
 
     public PieceManager(TorrentMetadata metadata)
     {
@@ -46,13 +48,66 @@ public class PieceManager
     }
 
     /// <summary>
-    /// Gets the next piece to download from available pieces.
+    /// Reserves the next available piece that the peer has and we need.
+    /// The piece is locked so no other peer worker will try to download it.
+    /// Returns null if no suitable piece is available.
+    /// </summary>
+    public Piece? ReservePiece(BitField peerBitfield)
+    {
+        lock (_lock)
+        {
+            for (int i = 0; i < Pieces.Count; i++)
+            {
+                if (peerBitfield.HasPiece(i) 
+                    && !_havePieces.HasPiece(i) 
+                    && !_reservedPieces.Contains(i)
+                    && !Pieces[i].IsVerified)
+                {
+                    _reservedPieces.Add(i);
+                    return Pieces[i];
+                }
+            }
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Releases a previously reserved piece back to the pool (e.g. on failure).
+    /// </summary>
+    public void ReleasePiece(int pieceIndex)
+    {
+        lock (_lock)
+        {
+            _reservedPieces.Remove(pieceIndex);
+        }
+    }
+
+    /// <summary>
+    /// Returns true if the peer has any piece we still need and that is not reserved.
+    /// </summary>
+    public bool HasAnyUnreservedPiece(BitField peerBitfield)
+    {
+        lock (_lock)
+        {
+            for (int i = 0; i < Pieces.Count; i++)
+            {
+                if (peerBitfield.HasPiece(i) 
+                    && !_havePieces.HasPiece(i) 
+                    && !_reservedPieces.Contains(i)
+                    && !Pieces[i].IsVerified)
+                    return true;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Gets the next piece to download from available pieces (legacy, non-reserving).
     /// </summary>
     public Piece? GetNextPieceToDownload(BitField peerBitfield)
     {
         lock (_lock)
         {
-            // Find pieces the peer has that we don't have
             for (int i = 0; i < Pieces.Count; i++)
             {
                 if (peerBitfield.HasPiece(i) && !_havePieces.HasPiece(i) && !Pieces[i].IsComplete)
@@ -76,7 +131,7 @@ public class PieceManager
     }
 
     /// <summary>
-    /// Marks a piece as verified and complete.
+    /// Marks a piece as verified and complete. Also removes any reservation.
     /// </summary>
     public void MarkPieceComplete(int pieceIndex)
     {
@@ -85,8 +140,25 @@ public class PieceManager
             if (pieceIndex >= 0 && pieceIndex < Pieces.Count)
             {
                 _havePieces.SetPiece(pieceIndex);
+                _reservedPieces.Remove(pieceIndex);
             }
         }
+    }
+
+    /// <summary>
+    /// Number of verified/completed pieces.
+    /// </summary>
+    public int CompletedPiecesCount
+    {
+        get { lock (_lock) { return _havePieces.CountSetBits(); } }
+    }
+
+    /// <summary>
+    /// Number of currently reserved (in-progress) pieces.
+    /// </summary>
+    public int ReservedPiecesCount
+    {
+        get { lock (_lock) { return _reservedPieces.Count; } }
     }
 
     /// <summary>
@@ -97,19 +169,24 @@ public class PieceManager
         lock (_lock)
         {
             if (Pieces.Count == 0) return 0;
-            int completePieces = Pieces.Count(p => p.IsVerified);
-            return (double)completePieces / Pieces.Count * 100.0;
+            return (double)_havePieces.CountSetBits() / Pieces.Count * 100.0;
         }
     }
 
     /// <summary>
-    /// Gets the total number of bytes downloaded.
+    /// Gets the total number of bytes downloaded (verified pieces only).
     /// </summary>
     public long GetDownloadedBytes()
     {
         lock (_lock)
         {
-            return Pieces.Where(p => p.IsVerified).Sum(p => p.Length);
+            long total = 0;
+            for (int i = 0; i < Pieces.Count; i++)
+            {
+                if (_havePieces.HasPiece(i))
+                    total += Pieces[i].Length;
+            }
+            return total;
         }
     }
 

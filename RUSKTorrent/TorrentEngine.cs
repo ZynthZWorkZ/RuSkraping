@@ -422,9 +422,15 @@ public class TorrentEngine : IDisposable
         return path;
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  MAIN DOWNLOAD LOOP
-    // ═══════════════════════════════════════════════════════════
+    // ═══════════════════════════════════════════════════════════════════════
+    //  MAIN DOWNLOAD LOOP — Aggressive pipelining + multi-peer parallel
+    // ═══════════════════════════════════════════════════════════════════════
+
+    // Tuning constants
+    private const int PIPELINE_DEPTH      = 16;   // Block requests in-flight per peer
+    private const int BLOCK_TIMEOUT_SEC   = 15;   // Re-request a block after this
+    private const int PIECE_TIMEOUT_SEC   = 60;   // Abandon a piece after this
+    private const int PROGRESS_INTERVAL_MS = 3000; // Log progress every N ms
 
     private async Task DownloadTorrentAsync(TorrentContext context)
     {
@@ -435,16 +441,13 @@ public class TorrentEngine : IDisposable
         {
             ErrorLogger.LogMessage($"[TorrentEngine] Starting download for: {torrent.Name}", "INFO");
             ErrorLogger.LogMessage($"[TorrentEngine] Save path: {torrent.SavePath}", "INFO");
-            ErrorLogger.LogMessage($"[TorrentEngine] Total size: {torrent.TotalSize} bytes", "INFO");
+            ErrorLogger.LogMessage($"[TorrentEngine] Total size: {FormatBytes(torrent.TotalSize)}", "INFO");
             ErrorLogger.LogMessage($"[TorrentEngine] Listening on port: {_listenPort}", "INFO");
             ErrorLogger.LogMessage($"[TorrentEngine] Info hash: {torrent.InfoHash}", "INFO");
-            
-            // Step 1: Piece map
-            ErrorLogger.LogMessage($"[TorrentEngine] Piece map built: {context.PieceManager!.Pieces.Count} pieces", "INFO");
+            ErrorLogger.LogMessage($"[TorrentEngine] Piece map built: {context.PieceManager!.Pieces.Count} pieces, pipeline depth: {PIPELINE_DEPTH}", "INFO");
 
-            // Step 2: Announce to trackers
+            // Step 1: Announce to trackers
             ErrorLogger.LogMessage($"[TorrentEngine] Announcing to all trackers...", "INFO");
-            ErrorLogger.LogMessage($"[TorrentEngine] Trackers available: {string.Join(", ", context.Metadata!.Trackers)}", "INFO");
             
             var trackerResponse = await context.TrackerClient!.AnnounceAsync(
                 torrent.Uploaded,
@@ -455,10 +458,10 @@ public class TorrentEngine : IDisposable
 
             ErrorLogger.LogMessage($"[TorrentEngine] Found {trackerResponse.Peers.Count} unique peers from all trackers", "INFO");
 
-            // Step 3: Try connecting to peers (outgoing) - connects to ALL reachable peers
+            // Step 2: Try connecting to peers (outgoing) - connects to ALL reachable peers
             int connectedCount = await TryConnectToPeersAsync(context, trackerResponse.Peers, ct);
 
-            // Step 4: If no outgoing connections worked, wait for incoming + re-announce
+            // Step 3: If no outgoing connections worked, wait for incoming + re-announce
             if (connectedCount == 0)
             {
                 ErrorLogger.LogMessage($"[TorrentEngine] No outgoing connections succeeded. Waiting for incoming peers + re-announcing...", "INFO");
@@ -472,10 +475,10 @@ public class TorrentEngine : IDisposable
                 }
             }
 
-            // Step 5: Start re-announce loop in background — fully observed
+            // Step 4: Start re-announce loop in background — fully observed
             _ = ReAnnounceLoopSafeAsync(context, ct);
 
-            // Step 6: Download pieces!
+            // Step 5: Download pieces using multi-peer pipelining!
             await DownloadPiecesAsync(context, ct);
 
             // Download complete!
@@ -508,6 +511,288 @@ public class TorrentEngine : IDisposable
         }
     }
 
+    // ═══════════════════════════════════════════════════════════
+    //  MULTI-PEER PIPELINED DOWNLOAD
+    // ═══════════════════════════════════════════════════════════
+
+    /// <summary>
+    /// Downloads pieces using multiple per-peer workers in parallel.
+    /// Each worker pipelines block requests (keeps PIPELINE_DEPTH requests in-flight).
+    /// The manager loop spawns workers for new unchoked peers and reports progress.
+    /// </summary>
+    private async Task DownloadPiecesAsync(TorrentContext context, CancellationToken ct)
+    {
+        var torrent = context.Torrent;
+
+        // Send interested to ALL connected peers so they can unchoke us
+        await SendInterestedToAllPeers(context);
+
+        // Track per-peer worker tasks: peer → worker task
+        var activeWorkers = new Dictionary<PeerConnection, Task>();
+        long lastProgressBytes = 0;
+        var lastProgressTime = DateTime.UtcNow;
+        int lastLoggedPieces = 0;
+        int noWorkerCycles = 0;
+
+        while (!context.PieceManager!.IsComplete && !ct.IsCancellationRequested)
+        {
+            // ── Gather unchoked peers ──────────────────────────────
+            List<PeerConnection> unchokedPeers;
+            lock (context.PeerLock)
+            {
+                unchokedPeers = context.Peers
+                    .Where(p => p.IsConnected && !p.PeerChoking && p.PeerBitfield != null)
+                    .ToList();
+            }
+
+            // ── Spawn a worker for each unchoked peer that doesn't have one ──
+            foreach (var peer in unchokedPeers)
+            {
+                if (!activeWorkers.TryGetValue(peer, out var existingTask) || existingTask.IsCompleted)
+                {
+                    activeWorkers[peer] = PeerDownloadWorkerSafeAsync(context, peer, ct);
+                }
+            }
+
+            // ── Prune dead workers ────────────────────────────────
+            var dead = activeWorkers
+                .Where(kv => kv.Value.IsCompleted || !kv.Key.IsConnected)
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (var d in dead)
+                activeWorkers.Remove(d);
+
+            // ── Report progress ───────────────────────────────────
+            var now = DateTime.UtcNow;
+            int completedPieces = context.PieceManager.CompletedPiecesCount;
+            int reservedPieces  = context.PieceManager.ReservedPiecesCount;
+
+            if (completedPieces > lastLoggedPieces || (now - lastProgressTime).TotalMilliseconds >= PROGRESS_INTERVAL_MS)
+            {
+                long currentBytes = context.PieceManager.GetDownloadedBytes();
+                double elapsedSec = (now - lastProgressTime).TotalSeconds;
+                long bytesDelta = currentBytes - lastProgressBytes;
+                double speed = elapsedSec > 0 ? bytesDelta / elapsedSec : 0;
+
+                torrent.Downloaded = currentBytes;
+                torrent.Progress = context.PieceManager.GetProgress();
+
+                ErrorLogger.LogMessage(
+                    $"[TorrentEngine] ⚡ {torrent.Progress:F1}% | " +
+                    $"{completedPieces}/{context.PieceManager.Pieces.Count} pieces | " +
+                    $"{FormatBytes(currentBytes)}/{FormatBytes(torrent.TotalSize)} | " +
+                    $"{FormatSpeed(speed)} | " +
+                    $"{activeWorkers.Count} workers, {reservedPieces} in-flight, {unchokedPeers.Count} unchoked",
+                    "INFO");
+
+                TorrentUpdated?.Invoke(this, torrent);
+
+                lastProgressBytes = currentBytes;
+                lastProgressTime  = now;
+                lastLoggedPieces  = completedPieces;
+            }
+
+            // ── Handle starvation ─────────────────────────────────
+            if (activeWorkers.Count == 0)
+            {
+                noWorkerCycles++;
+
+                if (noWorkerCycles >= 3)
+                {
+                    // Try to find any usable peer
+                    var peer = await WaitForUnchokedPeer(context, ct);
+                    if (peer == null && !context.PieceManager.IsComplete)
+                    {
+                        ErrorLogger.LogMessage("[TorrentEngine] No usable peers after waiting. Giving up.", "ERROR");
+                        torrent.State = TorrentState.Error;
+                        TorrentUpdated?.Invoke(this, torrent);
+                        return;
+                    }
+                    noWorkerCycles = 0;
+                }
+                else
+                {
+                    await Task.Delay(1000, ct);
+                }
+            }
+            else
+            {
+                noWorkerCycles = 0;
+                await Task.Delay(250, ct); // Normal polling interval
+            }
+        }
+
+        // Wait for all workers to finish
+        if (activeWorkers.Count > 0)
+        {
+            try { await Task.WhenAll(activeWorkers.Values); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Safe wrapper — catches everything so the task never faults unobserved.
+    /// </summary>
+    private async Task PeerDownloadWorkerSafeAsync(
+        TorrentContext context, PeerConnection peer, CancellationToken ct)
+    {
+        try
+        {
+            await PeerDownloadWorkerAsync(context, peer, ct);
+        }
+        catch (OperationCanceledException) { /* Expected during shutdown */ }
+        catch (Exception ex)
+        {
+            ErrorLogger.LogMessage(
+                $"[Worker {peer.PeerIp}:{peer.PeerPort}] Worker crashed: {ex.Message}", "WARN");
+        }
+    }
+
+    /// <summary>
+    /// Per-peer download worker: picks pieces, pipelines block requests, verifies & writes.
+    /// Runs until the peer disconnects, chokes us, or the download completes.
+    /// </summary>
+    private async Task PeerDownloadWorkerAsync(
+        TorrentContext context, PeerConnection peer, CancellationToken ct)
+    {
+        string tag = $"{peer.PeerIp}:{peer.PeerPort}";
+        int piecesFromThisPeer = 0;
+
+        ErrorLogger.LogMessage($"[Worker {tag}] ▶ Started (pipeline depth: {PIPELINE_DEPTH})", "INFO");
+
+        while (peer.IsConnected
+            && !peer.PeerChoking
+            && !context.PieceManager!.IsComplete
+            && !ct.IsCancellationRequested)
+        {
+            // 1. Reserve a piece for this peer
+            var piece = context.PieceManager.ReservePiece(
+                peer.PeerBitfield ?? new BitField(0));
+
+            if (piece == null)
+            {
+                // No unreserved pieces that this peer has — wait and re-check
+                await Task.Delay(500, ct);
+                continue;
+            }
+
+            bool success = false;
+            try
+            {
+                // 2. Pipeline all block requests for this piece
+                success = await DownloadPiecePipelinedAsync(peer, piece, ct);
+            }
+            catch (Exception ex) when (
+                ex is InvalidOperationException
+                || ex is IOException
+                || ex is SocketException)
+            {
+                // Peer died during download — expected
+                success = false;
+            }
+
+            if (!success)
+            {
+                piece.Reset();
+                context.PieceManager.ReleasePiece(piece.Index);
+                if (!peer.IsConnected || peer.PeerChoking)
+                    break; // Peer died or choked — exit worker
+                continue;  // Pick another piece
+            }
+
+            // 3. Verify SHA-1 hash
+            if (piece.Verify())
+            {
+                byte[] data = piece.GetPieceData();
+                await context.DiskManager!.WritePieceAsync(piece.Index, data);
+                context.PieceManager.MarkPieceComplete(piece.Index);
+                piecesFromThisPeer++;
+
+                // Free block memory now that piece is written to disk
+                piece.FreeBlockData();
+            }
+            else
+            {
+                ErrorLogger.LogMessage(
+                    $"[Worker {tag}] Piece {piece.Index} FAILED hash check, releasing", "WARN");
+                piece.Reset();
+                context.PieceManager.ReleasePiece(piece.Index);
+            }
+        }
+
+        ErrorLogger.LogMessage(
+            $"[Worker {tag}] ■ Stopped (downloaded {piecesFromThisPeer} pieces, " +
+            $"connected={peer.IsConnected}, choking={peer.PeerChoking})", "INFO");
+    }
+
+    /// <summary>
+    /// Downloads all blocks for a single piece using aggressive pipelining.
+    /// Keeps up to PIPELINE_DEPTH requests in-flight at all times, refilling
+    /// the pipeline as responses arrive. Uses batch sending for efficiency.
+    /// </summary>
+    private async Task<bool> DownloadPiecePipelinedAsync(
+        PeerConnection peer, Piece piece, CancellationToken ct)
+    {
+        var startTime = DateTime.UtcNow;
+
+        while (!piece.IsComplete && peer.IsConnected && !peer.PeerChoking && !ct.IsCancellationRequested)
+        {
+            // Check piece-level timeout
+            if ((DateTime.UtcNow - startTime).TotalSeconds > PIECE_TIMEOUT_SEC)
+            {
+                ErrorLogger.LogMessage(
+                    $"[Pipeline {peer.PeerIp}] Piece {piece.Index} timed out after {PIECE_TIMEOUT_SEC}s", "WARN");
+                return false;
+            }
+
+            // Count in-flight blocks
+            int inFlight = 0;
+            foreach (var b in piece.Blocks)
+                if (b.IsRequested && !b.IsReceived) inFlight++;
+
+            // Re-request timed-out blocks (makes them available for GetNextBlockToRequest)
+            foreach (var b in piece.Blocks)
+            {
+                if (b.IsTimedOut(TimeSpan.FromSeconds(BLOCK_TIMEOUT_SEC)))
+                {
+                    b.Reset();
+                    inFlight--;
+                }
+            }
+
+            // Fill the pipeline up to PIPELINE_DEPTH
+            int slotsAvailable = PIPELINE_DEPTH - inFlight;
+            if (slotsAvailable > 0)
+            {
+                var batch = new List<(int, int, int)>();
+
+                for (int i = 0; i < slotsAvailable; i++)
+                {
+                    var block = piece.GetNextBlockToRequest();
+                    if (block == null) break;
+
+                    piece.MarkBlockRequested((int)block.Offset);
+                    batch.Add((piece.Index, (int)block.Offset, block.Length));
+                }
+
+                if (batch.Count > 0)
+                {
+                    // Send all requests in a single TCP write
+                    await peer.SendRequestBatchAsync(batch);
+                }
+            }
+
+            // Brief wait to avoid busy-spinning
+            if (!piece.IsComplete)
+                await Task.Delay(15, ct);
+        }
+
+        return piece.IsComplete;
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    //  PEER MANAGEMENT HELPERS
+    // ═══════════════════════════════════════════════════════════
+
     /// <summary>
     /// Try to connect to peers from the tracker response (outgoing connections).
     /// Connects to ALL reachable peers, not just the first one.
@@ -538,14 +823,13 @@ public class TorrentEngine : IDisposable
         int successCount = 0;
         int failCount = 0;
 
-        // Connect in parallel batches of 10
-        const int batchSize = 10;
+        // Connect in parallel batches of 20
+        const int batchSize = 20;
         for (int batchStart = 0; batchStart < newPeers.Count; batchStart += batchSize)
         {
             if (ct.IsCancellationRequested) break;
 
             var batch = newPeers.Skip(batchStart).Take(batchSize).ToList();
-            ErrorLogger.LogMessage($"[TorrentEngine] Trying peer batch {batchStart / batchSize + 1} ({batch.Count} peers)", "INFO");
 
             var peerTasks = batch.Select(async peerInfo =>
             {
@@ -558,7 +842,6 @@ public class TorrentEngine : IDisposable
                     bool connected = await peer.ConnectAsync(8000);
                     if (connected)
                     {
-                        ErrorLogger.LogMessage($"[TorrentEngine] ✓ Connected to peer: {peerInfo.IP}:{peerInfo.Port}", "INFO");
                         lock (context.PeerLock)
                         {
                             context.Peers.Add(peer);
@@ -595,7 +878,6 @@ public class TorrentEngine : IDisposable
     /// <summary>
     /// Wait for incoming peers while periodically re-announcing to find new peers.
     /// Gives up after 3 re-announce cycles with no success.
-    /// Returns true if at least one connected peer is available.
     /// </summary>
     private async Task<bool> WaitForPeerWithReAnnounce(TorrentContext context, CancellationToken ct)
     {
@@ -605,9 +887,7 @@ public class TorrentEngine : IDisposable
         for (int attempt = 0; attempt < maxRetries && !ct.IsCancellationRequested; attempt++)
         {
             ErrorLogger.LogMessage($"[TorrentEngine] Waiting for incoming peers (attempt {attempt + 1}/{maxRetries})...", "INFO");
-            ErrorLogger.LogMessage($"[TorrentEngine] Listening on port {_listenPort} - if any seeder sees our announce, they can connect to us", "INFO");
 
-            // Wait for either an incoming peer or timeout
             try
             {
                 bool gotPeer = await context.IncomingPeerSignal.WaitAsync(
@@ -627,7 +907,7 @@ public class TorrentEngine : IDisposable
             }
             catch (OperationCanceledException) { throw; }
 
-            // Re-announce to trackers to discover new peers
+            // Re-announce to trackers
             ErrorLogger.LogMessage($"[TorrentEngine] Re-announcing to trackers...", "INFO");
             try
             {
@@ -640,7 +920,6 @@ public class TorrentEngine : IDisposable
 
                 if (response.Peers.Count > 0)
                 {
-                    ErrorLogger.LogMessage($"[TorrentEngine] Re-announce found {response.Peers.Count} peers, trying connections...", "INFO");
                     int connected = await TryConnectToPeersAsync(context, response.Peers, ct);
                     if (connected > 0) return true;
                 }
@@ -655,7 +934,7 @@ public class TorrentEngine : IDisposable
     }
 
     /// <summary>
-    /// Safe wrapper — catches everything so the task never faults unobserved.
+    /// Safe wrapper for ReAnnounceLoopAsync.
     /// </summary>
     private async Task ReAnnounceLoopSafeAsync(TorrentContext context, CancellationToken ct)
     {
@@ -679,7 +958,6 @@ public class TorrentEngine : IDisposable
         {
             try
             {
-                // Wait 2 minutes between re-announces
                 await Task.Delay(TimeSpan.FromMinutes(2), ct);
 
                 ErrorLogger.LogMessage($"[TorrentEngine] Periodic re-announce...", "INFO");
@@ -692,26 +970,10 @@ public class TorrentEngine : IDisposable
 
                 if (response.Peers.Count > 0)
                 {
-                    // Try connecting to any NEW peers we haven't tried
-                    var existingIps = new HashSet<string>();
-                    lock (context.PeerLock)
+                    int connected = await TryConnectToPeersAsync(context, response.Peers, ct);
+                    if (connected > 0)
                     {
-                        foreach (var p in context.Peers)
-                            existingIps.Add($"{p.PeerIp}:{p.PeerPort}");
-                    }
-
-                    var newPeers = response.Peers
-                        .Where(p => !existingIps.Contains($"{p.IP}:{p.Port}"))
-                        .ToList();
-
-                    if (newPeers.Count > 0)
-                    {
-                        ErrorLogger.LogMessage($"[TorrentEngine] Found {newPeers.Count} new peers, attempting connections...", "INFO");
-                        int connected = await TryConnectToPeersAsync(context, newPeers, ct);
-                        if (connected > 0)
-                        {
-                            await SendInterestedToAllPeers(context);
-                        }
+                        await SendInterestedToAllPeers(context);
                     }
                 }
             }
@@ -719,198 +981,6 @@ public class TorrentEngine : IDisposable
             catch (Exception ex)
             {
                 ErrorLogger.LogMessage($"[TorrentEngine] Re-announce error: {ex.Message}", "WARN");
-            }
-        }
-    }
-
-    /// <summary>
-    /// Main piece download loop - downloads from connected peers.
-    /// Resilient to peer disconnections - switches to another peer automatically.
-    /// </summary>
-    private async Task DownloadPiecesAsync(TorrentContext context, CancellationToken ct)
-    {
-        var torrent = context.Torrent;
-
-        // Send interested to ALL connected peers so they can unchoke us
-        await SendInterestedToAllPeers(context);
-
-        int piecesDownloaded = 0;
-        int consecutiveFailures = 0;
-        const int maxConsecutiveFailures = 10;
-
-        while (!context.PieceManager!.IsComplete && !ct.IsCancellationRequested)
-        {
-            // Find an active, unchoked peer
-            PeerConnection? activePeer = GetBestPeer(context);
-
-            if (activePeer == null)
-            {
-                // No unchoked peers - try to get one
-                activePeer = await WaitForUnchokedPeer(context, ct);
-                if (activePeer == null)
-                {
-                    ErrorLogger.LogMessage($"[TorrentEngine] No usable peers after waiting. Giving up.", "ERROR");
-                    torrent.State = TorrentState.Error;
-                    TorrentUpdated?.Invoke(this, torrent);
-                    return;
-                }
-            }
-
-            // Choose piece
-            var piece = context.PieceManager.GetNextPieceToDownload(
-                activePeer.PeerBitfield ?? new BitField(0));
-            
-            if (piece == null)
-            {
-                ErrorLogger.LogMessage($"[TorrentEngine] No pieces available from peer {activePeer.PeerIp}:{activePeer.PeerPort}", "WARN");
-                await Task.Delay(2000, ct);
-                continue;
-            }
-
-            ErrorLogger.LogMessage($"[TorrentEngine] Downloading piece {piece.Index}/{context.PieceManager.Pieces.Count} from {activePeer.PeerIp}:{activePeer.PeerPort}", "INFO");
-
-            // Download all blocks in this piece
-            bool pieceFailed = false;
-            while (!piece.IsComplete && !ct.IsCancellationRequested && !pieceFailed)
-            {
-                // Check if peer is still alive before each block
-                if (!activePeer.IsConnected)
-                {
-                    ErrorLogger.LogMessage($"[TorrentEngine] Peer {activePeer.PeerIp}:{activePeer.PeerPort} disconnected mid-piece, resetting piece {piece.Index}", "WARN");
-                    piece.Reset();
-                    pieceFailed = true;
-                    break;
-                }
-
-                var block = piece.GetNextBlockToRequest();
-                if (block == null)
-                {
-                    // All blocks are either received or in-flight. Wait for them.
-                    await Task.Delay(100, ct);
-                    
-                    // Check for timed-out blocks
-                    foreach (var b in piece.Blocks)
-                    {
-                        if (b.IsTimedOut(TimeSpan.FromSeconds(30)))
-                        {
-                            ErrorLogger.LogMessage($"[TorrentEngine] Block {b.Offset} in piece {piece.Index} timed out, resetting", "WARN");
-                            b.Reset();
-                        }
-                    }
-                    continue;
-                }
-
-                try
-                {
-                    // Request block
-                    piece.MarkBlockRequested((int)block.Offset);
-                    await activePeer.RequestBlockAsync(piece.Index, (int)block.Offset, block.Length);
-
-                    // Wait for block to be received (with timeout)
-                    int waitMs = 0;
-                    while (!block.IsReceived && waitMs < 15000 && !ct.IsCancellationRequested && activePeer.IsConnected)
-                    {
-                        await Task.Delay(100, ct);
-                        waitMs += 100;
-                    }
-
-                    if (!block.IsReceived)
-                    {
-                        if (!activePeer.IsConnected)
-                        {
-                            ErrorLogger.LogMessage($"[TorrentEngine] Peer disconnected while waiting for block", "WARN");
-                            piece.Reset();
-                            pieceFailed = true;
-                        }
-                        else
-                        {
-                            ErrorLogger.LogMessage($"[TorrentEngine] Block {block.Offset} timed out, will retry", "WARN");
-                            block.Reset();
-                        }
-                    }
-                }
-                catch (InvalidOperationException)
-                {
-                    // Peer disconnected mid-request - this is the exact bug we're fixing
-                    ErrorLogger.LogMessage($"[TorrentEngine] Peer {activePeer.PeerIp}:{activePeer.PeerPort} died during request, switching peer", "WARN");
-                    piece.Reset();
-                    pieceFailed = true;
-                }
-                catch (IOException)
-                {
-                    ErrorLogger.LogMessage($"[TorrentEngine] IO error with peer {activePeer.PeerIp}:{activePeer.PeerPort}, switching peer", "WARN");
-                    activePeer.Disconnect();
-                    piece.Reset();
-                    pieceFailed = true;
-                }
-                catch (SocketException)
-                {
-                    ErrorLogger.LogMessage($"[TorrentEngine] Socket error with peer {activePeer.PeerIp}:{activePeer.PeerPort}, switching peer", "WARN");
-                    activePeer.Disconnect();
-                    piece.Reset();
-                    pieceFailed = true;
-                }
-            }
-
-            if (pieceFailed)
-            {
-                consecutiveFailures++;
-                ErrorLogger.LogMessage($"[TorrentEngine] Piece {piece.Index} failed (consecutive failures: {consecutiveFailures}/{maxConsecutiveFailures})", "WARN");
-                
-                if (consecutiveFailures >= maxConsecutiveFailures)
-                {
-                    ErrorLogger.LogMessage($"[TorrentEngine] Too many consecutive failures. Re-announcing to find fresh peers...", "WARN");
-                    try
-                    {
-                        var response = await context.TrackerClient!.AnnounceAsync(
-                            torrent.Uploaded, torrent.Downloaded,
-                            torrent.TotalSize - torrent.Downloaded, TrackerEvent.Started);
-                        
-                        if (response.Peers.Count > 0)
-                        {
-                            await TryConnectToPeersAsync(context, response.Peers, ct);
-                            await SendInterestedToAllPeers(context);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        ErrorLogger.LogMessage($"[TorrentEngine] Emergency re-announce failed: {ex.Message}", "WARN");
-                    }
-                    consecutiveFailures = 0;
-                }
-                
-                // Small delay before retrying to avoid tight loop
-                await Task.Delay(1000, ct);
-                continue;
-            }
-
-            if (piece.IsComplete)
-            {
-                consecutiveFailures = 0; // Reset on success
-                
-                // Verify SHA-1
-                ErrorLogger.LogMessage($"[TorrentEngine] Verifying piece {piece.Index}", "INFO");
-                if (piece.Verify())
-                {
-                    ErrorLogger.LogMessage($"[TorrentEngine] Piece {piece.Index} verified ✓", "INFO");
-                    
-                    byte[] pieceData = piece.GetPieceData();
-                    await context.DiskManager!.WritePieceAsync(piece.Index, pieceData);
-                    
-                    context.PieceManager.MarkPieceComplete(piece.Index);
-                    piecesDownloaded++;
-                    
-                    torrent.Downloaded = context.PieceManager.GetDownloadedBytes();
-                    torrent.Progress = context.PieceManager.GetProgress();
-                    
-                    ErrorLogger.LogMessage($"[TorrentEngine] Progress: {torrent.Progress:F2}% ({piecesDownloaded}/{context.PieceManager.Pieces.Count} pieces)", "INFO");
-                    TorrentUpdated?.Invoke(this, torrent);
-                }
-                else
-                {
-                    ErrorLogger.LogMessage($"[TorrentEngine] Piece {piece.Index} hash verification FAILED, retrying", "ERROR");
-                    piece.Reset();
-                }
             }
         }
     }
@@ -936,24 +1006,9 @@ public class TorrentEngine : IDisposable
             }
             catch (Exception ex)
             {
-                ErrorLogger.LogMessage($"[TorrentEngine] Failed to send interested to {peer.PeerIp}:{peer.PeerPort}: {ex.Message}", "WARN");
+                ErrorLogger.LogMessage(
+                    $"[TorrentEngine] Failed to send interested to {peer.PeerIp}:{peer.PeerPort}: {ex.Message}", "WARN");
             }
-        }
-    }
-
-    /// <summary>
-    /// Get the best available peer (connected, unchoked, has pieces we need).
-    /// </summary>
-    private PeerConnection? GetBestPeer(TorrentContext context)
-    {
-        lock (context.PeerLock)
-        {
-            // Prefer unchoked peers
-            var unchoked = context.Peers
-                .Where(p => p.IsConnected && !p.PeerChoking && p.PeerBitfield != null)
-                .FirstOrDefault();
-            
-            return unchoked;
         }
     }
 
@@ -962,7 +1017,7 @@ public class TorrentEngine : IDisposable
     /// </summary>
     private async Task<PeerConnection?> WaitForUnchokedPeer(TorrentContext context, CancellationToken ct)
     {
-        // First check if we have any connected peers that are just choking us
+        // Check if we have any connected peers that are just choking us
         List<PeerConnection> chokingPeers;
         lock (context.PeerLock)
         {
@@ -971,9 +1026,9 @@ public class TorrentEngine : IDisposable
 
         if (chokingPeers.Count > 0)
         {
-            ErrorLogger.LogMessage($"[TorrentEngine] {chokingPeers.Count} peers are choking us, sending interested and waiting...", "INFO");
-            
-            // Send interested to all choking peers
+            ErrorLogger.LogMessage(
+                $"[TorrentEngine] {chokingPeers.Count} peers are choking us, sending interested and waiting...", "INFO");
+
             foreach (var peer in chokingPeers)
             {
                 try { await peer.SendInterestedAsync(); } catch { }
@@ -983,28 +1038,36 @@ public class TorrentEngine : IDisposable
             for (int i = 0; i < 150 && !ct.IsCancellationRequested; i++)
             {
                 await Task.Delay(100, ct);
-                var unchoked = GetBestPeer(context);
-                if (unchoked != null)
+                lock (context.PeerLock)
                 {
-                    ErrorLogger.LogMessage($"[TorrentEngine] Peer {unchoked.PeerIp}:{unchoked.PeerPort} unchoked us!", "INFO");
-                    return unchoked;
+                    var unchoked = context.Peers
+                        .FirstOrDefault(p => p.IsConnected && !p.PeerChoking && p.PeerBitfield != null);
+                    if (unchoked != null)
+                    {
+                        ErrorLogger.LogMessage(
+                            $"[TorrentEngine] Peer {unchoked.PeerIp}:{unchoked.PeerPort} unchoked us!", "INFO");
+                        return unchoked;
+                    }
                 }
             }
         }
 
-        // No connected peers at all - wait for incoming or re-announce
+        // No connected peers at all — wait for incoming or re-announce
         ErrorLogger.LogMessage($"[TorrentEngine] No usable peers. Waiting for incoming/re-announce...", "WARN");
-        
+
         for (int attempt = 0; attempt < 3 && !ct.IsCancellationRequested; attempt++)
         {
-            // Wait for incoming peer signal
             bool gotPeer = await context.IncomingPeerSignal.WaitAsync(TimeSpan.FromSeconds(30), ct);
             if (gotPeer)
             {
                 await SendInterestedToAllPeers(context);
-                await Task.Delay(3000, ct); // Give peers time to unchoke
-                var unchoked = GetBestPeer(context);
-                if (unchoked != null) return unchoked;
+                await Task.Delay(3000, ct);
+                lock (context.PeerLock)
+                {
+                    var unchoked = context.Peers
+                        .FirstOrDefault(p => p.IsConnected && !p.PeerChoking && p.PeerBitfield != null);
+                    if (unchoked != null) return unchoked;
+                }
             }
 
             // Re-announce
@@ -1022,8 +1085,12 @@ public class TorrentEngine : IDisposable
                     {
                         await SendInterestedToAllPeers(context);
                         await Task.Delay(3000, ct);
-                        var unchoked = GetBestPeer(context);
-                        if (unchoked != null) return unchoked;
+                        lock (context.PeerLock)
+                        {
+                            var unchoked = context.Peers
+                                .FirstOrDefault(p => p.IsConnected && !p.PeerChoking && p.PeerBitfield != null);
+                            if (unchoked != null) return unchoked;
+                        }
                     }
                 }
             }
@@ -1036,16 +1103,41 @@ public class TorrentEngine : IDisposable
         return null;
     }
 
+    // ═══════════════════════════════════════════════════════════
+    //  PEER MESSAGE HANDLER
+    // ═══════════════════════════════════════════════════════════
+
     private void OnPeerMessageReceived(TorrentContext context, PeerConnection peer, PeerMessage message)
     {
         if (message is PieceMessage pieceMsg)
         {
             var piece = context.PieceManager!.GetPiece(pieceMsg.Index);
-            if (piece != null)
-            {
-                piece.ReceiveBlock(pieceMsg.Begin, pieceMsg.Block);
-            }
+            piece?.ReceiveBlock(pieceMsg.Begin, pieceMsg.Block);
         }
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    //  FORMATTING HELPERS
+    // ═══════════════════════════════════════════════════════════
+
+    private static string FormatSpeed(double bytesPerSecond)
+    {
+        if (bytesPerSecond >= 1024 * 1024)
+            return $"{bytesPerSecond / (1024 * 1024):F1} MB/s";
+        if (bytesPerSecond >= 1024)
+            return $"{bytesPerSecond / 1024:F1} KB/s";
+        return $"{bytesPerSecond:F0} B/s";
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes >= 1024L * 1024 * 1024)
+            return $"{bytes / (1024.0 * 1024 * 1024):F2} GB";
+        if (bytes >= 1024 * 1024)
+            return $"{bytes / (1024.0 * 1024):F1} MB";
+        if (bytes >= 1024)
+            return $"{bytes / 1024.0:F1} KB";
+        return $"{bytes} B";
     }
 
     public void Dispose()

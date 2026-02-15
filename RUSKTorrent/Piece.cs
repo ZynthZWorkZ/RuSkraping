@@ -134,6 +134,21 @@ public class Piece
         }
     }
 
+    /// <summary>
+    /// Frees block data memory after the piece has been written to disk.
+    /// Keeps the block metadata intact but releases the byte arrays.
+    /// </summary>
+    public void FreeBlockData()
+    {
+        lock (_lock)
+        {
+            foreach (var block in Blocks)
+            {
+                block.Data = null;
+            }
+        }
+    }
+
     public int GetReceivedBlockCount()
     {
         lock (_lock)

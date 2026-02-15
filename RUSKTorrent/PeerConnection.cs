@@ -276,6 +276,11 @@ public class PeerConnection : IDisposable
                 PeerInterested = false;
                 break;
                 
+            case MessageType.Have:
+                var haveMsg = (HaveMessage)message;
+                PeerBitfield?.SetPiece(haveMsg.PieceIndex);
+                break;
+                
             case MessageType.Bitfield:
                 var bitfieldMsg = (BitfieldMessage)message;
                 PeerBitfield = new BitField(bitfieldMsg.Bitfield, bitfieldMsg.Bitfield.Length * 8);
@@ -363,6 +368,85 @@ public class PeerConnection : IDisposable
             Length = blockLength
         };
         await SendMessageAsync(request);
+    }
+
+    /// <summary>
+    /// Sends multiple block requests in a single TCP write for maximum pipelining efficiency.
+    /// Each request is 17 bytes on the wire: 4 (length prefix=13) + 1 (type=6) + 4 (index) + 4 (begin) + 4 (length).
+    /// </summary>
+    public async Task SendRequestBatchAsync(List<(int PieceIndex, int BlockOffset, int BlockLength)> requests)
+    {
+        if (requests.Count == 0) return;
+
+        if (!IsConnected || _stream == null)
+            throw new InvalidOperationException("Not connected");
+
+        await _sendLock.WaitAsync();
+        try
+        {
+            if (!IsConnected || _stream == null)
+                throw new InvalidOperationException("Not connected");
+
+            // Build all request messages into a single buffer
+            // Wire format per request: [4-byte length prefix (=13)] [1-byte type (=6)] [4-byte index] [4-byte begin] [4-byte length]
+            const int bytesPerRequest = 17;
+            var buffer = new byte[requests.Count * bytesPerRequest];
+
+            for (int i = 0; i < requests.Count; i++)
+            {
+                int off = i * bytesPerRequest;
+                var (pieceIndex, blockOffset, blockLength) = requests[i];
+
+                // Length prefix: 13 (big-endian)
+                buffer[off + 0] = 0;
+                buffer[off + 1] = 0;
+                buffer[off + 2] = 0;
+                buffer[off + 3] = 13;
+
+                // Message type: Request (6)
+                buffer[off + 4] = 6;
+
+                // Piece index (big-endian)
+                buffer[off + 5] = (byte)(pieceIndex >> 24);
+                buffer[off + 6] = (byte)(pieceIndex >> 16);
+                buffer[off + 7] = (byte)(pieceIndex >> 8);
+                buffer[off + 8] = (byte)pieceIndex;
+
+                // Block offset (big-endian)
+                buffer[off + 9] = (byte)(blockOffset >> 24);
+                buffer[off + 10] = (byte)(blockOffset >> 16);
+                buffer[off + 11] = (byte)(blockOffset >> 8);
+                buffer[off + 12] = (byte)blockOffset;
+
+                // Block length (big-endian)
+                buffer[off + 13] = (byte)(blockLength >> 24);
+                buffer[off + 14] = (byte)(blockLength >> 16);
+                buffer[off + 15] = (byte)(blockLength >> 8);
+                buffer[off + 16] = (byte)blockLength;
+            }
+
+            await _stream.WriteAsync(buffer, 0, buffer.Length);
+            await _stream.FlushAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+            Disconnect();
+            throw new InvalidOperationException("Not connected");
+        }
+        catch (IOException)
+        {
+            Disconnect();
+            throw;
+        }
+        catch (SocketException)
+        {
+            Disconnect();
+            throw;
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
     }
 
     /// <summary>
