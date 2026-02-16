@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace RuSkraping.RUSKTorrent;
@@ -7,12 +8,19 @@ namespace RuSkraping.RUSKTorrent;
 /// <summary>
 /// Handles all disk I/O operations for torrent downloads.
 /// Writes pieces to disk and reads them back as needed.
+/// Thread-safe: uses async-friendly locking and retry logic
+/// to handle temporary file locks from Windows Defender, indexer, etc.
 /// </summary>
 public class DiskManager : IDisposable
 {
     private readonly string _downloadPath;
     private readonly TorrentMetadata _metadata;
-    private readonly object _lock = new object();
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly SemaphoreSlim _readLock = new(1, 1);
+
+    // Retry settings for file I/O (handles transient locks from AV / indexer)
+    private const int MAX_RETRIES = 5;
+    private const int INITIAL_RETRY_DELAY_MS = 50;
 
     public DiskManager(string downloadPath, TorrentMetadata metadata)
     {
@@ -25,24 +33,27 @@ public class DiskManager : IDisposable
 
     /// <summary>
     /// Writes a complete piece to disk.
+    /// Uses async-friendly locking and retry logic for robustness.
     /// </summary>
     public async Task WritePieceAsync(int pieceIndex, byte[] pieceData)
     {
-        lock (_lock)
+        await _writeLock.WaitAsync();
+        try
         {
             long pieceOffset = (long)pieceIndex * _metadata.PieceLength;
-            WritePieceToFiles(pieceOffset, pieceData);
+            await WritePieceToFilesWithRetryAsync(pieceOffset, pieceData);
+        }
+        finally
+        {
+            _writeLock.Release();
         }
     }
 
     /// <summary>
-    /// Writes piece data across potentially multiple files.
+    /// Writes piece data across potentially multiple files, with retry on transient IO errors.
     /// </summary>
-    private void WritePieceToFiles(long pieceOffset, byte[] pieceData)
+    private async Task WritePieceToFilesWithRetryAsync(long pieceOffset, byte[] pieceData)
     {
-        int dataOffset = 0;
-        long bytesRemaining = pieceData.Length;
-
         foreach (var file in _metadata.Files)
         {
             // Check if this file contains part of this piece
@@ -67,19 +78,47 @@ public class DiskManager : IDisposable
                         Directory.CreateDirectory(directory);
                     }
 
-                    // Open or create file and write data
-                    using var fileStream = new FileStream(
-                        filePath,
-                        FileMode.OpenOrCreate,
-                        FileAccess.Write,
-                        FileShare.None
-                    );
-
-                    fileStream.Seek(fileWriteOffset, SeekOrigin.Begin);
-                    fileStream.Write(pieceData, (int)pieceReadOffset, (int)bytesToWrite);
-                    fileStream.Flush();
+                    // Retry loop to handle transient file locks (AV, Windows indexer, etc.)
+                    await WriteWithRetryAsync(filePath, fileWriteOffset, pieceData, (int)pieceReadOffset, (int)bytesToWrite);
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Writes data to a file at a specific offset, with retry logic for transient IO errors.
+    /// Uses FileShare.ReadWrite to allow concurrent access from other processes.
+    /// </summary>
+    private static async Task WriteWithRetryAsync(
+        string filePath, long fileOffset, byte[] data, int dataOffset, int count)
+    {
+        int retryDelay = INITIAL_RETRY_DELAY_MS;
+
+        for (int attempt = 1; attempt <= MAX_RETRIES; attempt++)
+        {
+            try
+            {
+                using var fileStream = new FileStream(
+                    filePath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.Write,
+                    FileShare.ReadWrite  // Allow concurrent access — prevents "file in use" from AV/indexer
+                );
+
+                fileStream.Seek(fileOffset, SeekOrigin.Begin);
+                fileStream.Write(data, dataOffset, count);
+                fileStream.Flush();
+                return; // Success
+            }
+            catch (IOException) when (attempt < MAX_RETRIES)
+            {
+                // Transient file lock — wait and retry with exponential backoff
+                ErrorLogger.LogMessage(
+                    $"[DiskManager] File write attempt {attempt}/{MAX_RETRIES} failed for {Path.GetFileName(filePath)}, retrying in {retryDelay}ms...", "WARN");
+                await Task.Delay(retryDelay);
+                retryDelay *= 2; // Exponential backoff: 50 → 100 → 200 → 400ms
+            }
+            // Last attempt: let the exception propagate
         }
     }
 
@@ -88,24 +127,24 @@ public class DiskManager : IDisposable
     /// </summary>
     public async Task<byte[]> ReadPieceAsync(int pieceIndex)
     {
-        return await Task.Run(() =>
+        await _readLock.WaitAsync();
+        try
         {
-            lock (_lock)
-            {
-                long pieceLength = CalculatePieceLength(pieceIndex);
-                byte[] pieceData = new byte[pieceLength];
-                long pieceOffset = (long)pieceIndex * _metadata.PieceLength;
+            long pieceLength = CalculatePieceLength(pieceIndex);
+            byte[] pieceData = new byte[pieceLength];
+            long pieceOffset = (long)pieceIndex * _metadata.PieceLength;
 
-                ReadPieceFromFiles(pieceOffset, pieceData);
-                return pieceData;
-            }
-        });
+            ReadPieceFromFiles(pieceOffset, pieceData);
+            return pieceData;
+        }
+        finally
+        {
+            _readLock.Release();
+        }
     }
 
     private void ReadPieceFromFiles(long pieceOffset, byte[] buffer)
     {
-        int bufferOffset = 0;
-
         foreach (var file in _metadata.Files)
         {
             if (pieceOffset < file.Offset + file.Length && pieceOffset + buffer.Length > file.Offset)
@@ -127,7 +166,7 @@ public class DiskManager : IDisposable
                             filePath,
                             FileMode.Open,
                             FileAccess.Read,
-                            FileShare.Read
+                            FileShare.ReadWrite  // Allow concurrent writes while reading
                         );
 
                         fileStream.Seek(fileReadOffset, SeekOrigin.Begin);
@@ -168,7 +207,8 @@ public class DiskManager : IDisposable
 
     public void Dispose()
     {
-        // Cleanup if needed
+        _writeLock.Dispose();
+        _readLock.Dispose();
         GC.SuppressFinalize(this);
     }
 }

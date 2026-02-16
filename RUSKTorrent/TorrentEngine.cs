@@ -865,6 +865,10 @@ public class TorrentEngine : IDisposable
                     $"[TorrentEngine] 🏁 ENDGAME MODE activated! {context.PieceManager.RemainingPiecesCount} pieces remaining", "INFO");
             }
 
+            // If piece was already completed by another peer (endgame race), skip immediately
+            if (piece.IsVerified)
+                continue;
+
             bool success = false;
             bool isEndgamePiece = endgame;
             try
@@ -882,11 +886,9 @@ public class TorrentEngine : IDisposable
                 success = false;
             }
 
-            // If piece was already completed by another peer (endgame), skip
+            // After download, check again if another worker already completed this piece
             if (piece.IsVerified)
-            {
                 continue;
-            }
 
             if (!success)
             {
@@ -901,13 +903,33 @@ public class TorrentEngine : IDisposable
             }
 
             // 3. Verify SHA-1 hash
-            // Double-check it wasn't already verified by another endgame worker
-            if (piece.IsVerified)
-                continue;
-
-            if (piece.Verify())
+            if (!piece.Verify())
             {
-                byte[] data = piece.GetPieceData();
+                ErrorLogger.LogMessage(
+                    $"[Worker {tag}] Piece {piece.Index} FAILED hash check, releasing", "WARN");
+                piece.Reset();
+                if (!isEndgamePiece)
+                    context.PieceManager.ReleasePiece(piece.Index);
+                continue;
+            }
+
+            // 4. Atomically claim the right to write this piece to disk.
+            //    In endgame, multiple workers may verify the same piece — only one should write.
+            if (!piece.TryClaimForWrite())
+            {
+                // Another worker already claimed this piece — skip
+                continue;
+            }
+
+            try
+            {
+                byte[]? data = piece.GetPieceData();
+                if (data == null)
+                {
+                    // Block data was freed by another worker — piece already handled
+                    continue;
+                }
+
                 await context.DiskManager!.WritePieceAsync(piece.Index, data);
                 context.PieceManager.MarkPieceComplete(piece.Index);
                 piecesFromThisPeer++;
@@ -921,11 +943,12 @@ public class TorrentEngine : IDisposable
                     await CancelDuplicateRequestsAsync(context, peer, piece);
                 }
             }
-            else
+            catch (Exception ex)
             {
                 ErrorLogger.LogMessage(
-                    $"[Worker {tag}] Piece {piece.Index} FAILED hash check, releasing", "WARN");
-                piece.Reset();
+                    $"[Worker {tag}] Failed to write piece {piece.Index} to disk: {ex.Message}", "ERROR");
+                // Don't reset the piece — it was verified, just disk write failed.
+                // Another attempt (or a retry) can try again.
                 if (!isEndgamePiece)
                     context.PieceManager.ReleasePiece(piece.Index);
             }

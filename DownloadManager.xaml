@@ -226,68 +226,147 @@
             <ListView x:Name="TorrentsListView" Grid.Row="2" Margin="20" SelectionChanged="TorrentsListView_SelectionChanged" MouseDoubleClick="TorrentsListView_MouseDoubleClick">
                 <ListView.ItemTemplate>
                     <DataTemplate>
-                        <Grid Margin="5">
+                        <Grid Margin="8,6">
                             <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
 
-                            <!-- Torrent Name and State -->
+                            <!-- Torrent Name and Progress -->
                             <Grid Grid.Row="0" Margin="0,0,0,8">
                                 <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
 
-                                <TextBlock Grid.Column="0" Text="{Binding Name}" FontSize="16" FontWeight="SemiBold" 
-                                          Foreground="{StaticResource TextPrimaryBrush}"/>
+                                <!-- State Icon -->
+                                <fa:FontAwesome Grid.Column="0" FontSize="18" Margin="0,0,12,0" VerticalAlignment="Center">
+                                    <fa:FontAwesome.Style>
+                                        <Style TargetType="fa:FontAwesome">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding State}" Value="Downloading">
+                                                    <Setter Property="Icon" Value="ArrowCircleDown"/>
+                                                    <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding State}" Value="Seeding">
+                                                    <Setter Property="Icon" Value="ArrowCircleUp"/>
+                                                    <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding State}" Value="Paused">
+                                                    <Setter Property="Icon" Value="Pause"/>
+                                                    <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding State}" Value="Stopped">
+                                                    <Setter Property="Icon" Value="Stop"/>
+                                                    <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding State}" Value="Error">
+                                                    <Setter Property="Icon" Value="ExclamationTriangle"/>
+                                                    <Setter Property="Foreground" Value="{StaticResource DangerBrush}"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding State}" Value="QueuedForDownload">
+                                                    <Setter Property="Icon" Value="ClockOutline"/>
+                                                    <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding State}" Value="Checking">
+                                                    <Setter Property="Icon" Value="Cog"/>
+                                                    <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </fa:FontAwesome.Style>
+                                </fa:FontAwesome>
+
+                                <!-- Torrent Name -->
+                                <TextBlock Grid.Column="1" Text="{Binding Name}" FontSize="16" FontWeight="SemiBold" 
+                                          Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                                 
-                                <StackPanel Grid.Column="1" Orientation="Horizontal">
-                                    <TextBlock Text="{Binding StateText}" FontSize="12" 
-                                              Foreground="{StaticResource AccentBrush}" Margin="0,0,15,0"/>
-                                    <TextBlock Text="{Binding ProgressFormatted}" FontSize="12" FontWeight="Bold"
-                                              Foreground="{StaticResource SuccessBrush}" Margin="0,0,10,0"/>
-                                    <TextBlock Text="{Binding TotalSizeFormatted}" FontSize="12"
-                                              Foreground="{StaticResource TextSecondaryBrush}"/>
+                                <!-- Progress and State -->
+                                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Border Background="{StaticResource SecondaryBrush}" CornerRadius="4" Padding="8,4" Margin="0,0,8,0">
+                                        <TextBlock Text="{Binding StateText}" FontSize="11" FontWeight="SemiBold"
+                                                  Foreground="{StaticResource AccentBrush}"/>
+                                    </Border>
+                                    <TextBlock Text="{Binding ProgressFormatted}" FontSize="16" FontWeight="Bold"
+                                              Foreground="{StaticResource SuccessBrush}"/>
                                 </StackPanel>
                             </Grid>
 
-                            <!-- Progress Bar -->
-                            <ProgressBar Grid.Row="1" Value="{Binding Progress}" Maximum="100" Margin="0,0,0,8"/>
+                            <!-- Size Info -->
+                            <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="30,0,0,6">
+                                <TextBlock Text="{Binding DownloadedFormatted}" FontSize="12" FontWeight="SemiBold"
+                                          Foreground="{StaticResource TextPrimaryBrush}"/>
+                                <TextBlock Text=" / " FontSize="12"
+                                          Foreground="{StaticResource TextSecondaryBrush}"/>
+                                <TextBlock Text="{Binding TotalSizeFormatted}" FontSize="12"
+                                          Foreground="{StaticResource TextSecondaryBrush}"/>
+                            </StackPanel>
 
-                            <!-- Stats -->
-                            <Grid Grid.Row="2">
+                            <!-- Progress Bar -->
+                            <ProgressBar Grid.Row="2" Value="{Binding Progress}" Maximum="100" Margin="30,0,0,10" Height="8"/>
+
+                            <!-- Stats Row -->
+                            <Grid Grid.Row="3" Margin="30,0,0,0">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="*"/>
                                 </Grid.ColumnDefinitions>
 
-                                <StackPanel Grid.Column="0" Orientation="Horizontal">
-                                    <fa:FontAwesome Icon="ArrowDown" FontSize="12" Foreground="{StaticResource SuccessBrush}" Margin="0,0,5,0"/>
-                                    <TextBlock Text="{Binding DownloadSpeedFormatted}" FontSize="12" 
-                                              Foreground="{StaticResource TextSecondaryBrush}"/>
-                                </StackPanel>
+                                <!-- Download Speed -->
+                                <Border Grid.Column="0" Background="#1E3A2E" CornerRadius="4" Padding="8,4" Margin="0,0,8,0">
+                                    <StackPanel Orientation="Horizontal">
+                                        <fa:FontAwesome Icon="ArrowDown" FontSize="11" Foreground="{StaticResource SuccessBrush}" Margin="0,0,5,0"/>
+                                        <TextBlock Text="{Binding DownloadSpeedFormatted}" FontSize="11" FontWeight="SemiBold"
+                                                  Foreground="{StaticResource SuccessBrush}"/>
+                                    </StackPanel>
+                                </Border>
 
-                                <StackPanel Grid.Column="1" Orientation="Horizontal">
-                                    <fa:FontAwesome Icon="ArrowUp" FontSize="12" Foreground="{StaticResource WarningBrush}" Margin="0,0,5,0"/>
-                                    <TextBlock Text="{Binding UploadSpeedFormatted}" FontSize="12" 
-                                              Foreground="{StaticResource TextSecondaryBrush}"/>
-                                </StackPanel>
+                                <!-- Upload Speed -->
+                                <Border Grid.Column="1" Background="#3A2E1E" CornerRadius="4" Padding="8,4" Margin="0,0,8,0">
+                                    <StackPanel Orientation="Horizontal">
+                                        <fa:FontAwesome Icon="ArrowUp" FontSize="11" Foreground="{StaticResource WarningBrush}" Margin="0,0,5,0"/>
+                                        <TextBlock Text="{Binding UploadSpeedFormatted}" FontSize="11" FontWeight="SemiBold"
+                                                  Foreground="{StaticResource WarningBrush}"/>
+                                    </StackPanel>
+                                </Border>
 
-                                <StackPanel Grid.Column="2" Orientation="Horizontal">
-                                    <fa:FontAwesome Icon="Users" FontSize="12" Foreground="{StaticResource AccentBrush}" Margin="0,0,5,0"/>
-                                    <TextBlock Text="{Binding PeersText}" FontSize="12" 
-                                              Foreground="{StaticResource TextSecondaryBrush}"/>
-                                </StackPanel>
+                                <!-- Peers -->
+                                <Border Grid.Column="2" Background="#1E2A3A" CornerRadius="4" Padding="8,4" Margin="0,0,8,0">
+                                    <StackPanel Orientation="Horizontal">
+                                        <fa:FontAwesome Icon="Users" FontSize="11" Foreground="{StaticResource AccentBrush}" Margin="0,0,5,0"/>
+                                        <TextBlock Text="{Binding PeersText}" FontSize="11" FontWeight="SemiBold"
+                                                  Foreground="{StaticResource TextPrimaryBrush}"/>
+                                        <TextBlock Text=" peers" FontSize="11"
+                                                  Foreground="{StaticResource TextSecondaryBrush}" Margin="3,0,0,0"/>
+                                    </StackPanel>
+                                </Border>
 
-                                <StackPanel Grid.Column="3" Orientation="Horizontal">
-                                    <fa:FontAwesome Icon="ClockOutline" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,5,0"/>
-                                    <TextBlock Text="{Binding ETAFormatted}" FontSize="12" 
-                                              Foreground="{StaticResource TextSecondaryBrush}"/>
-                                </StackPanel>
+                                <!-- ETA -->
+                                <Border Grid.Column="3" Background="#2A1E3A" CornerRadius="4" Padding="8,4" Margin="0,0,8,0">
+                                    <StackPanel Orientation="Horizontal">
+                                        <fa:FontAwesome Icon="ClockOutline" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,5,0"/>
+                                        <TextBlock Text="{Binding ETAFormatted}" FontSize="11" FontWeight="SemiBold"
+                                                  Foreground="{StaticResource TextPrimaryBrush}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Ratio -->
+                                <Border Grid.Column="4" Background="#3A1E2E" CornerRadius="4" Padding="8,4">
+                                    <StackPanel Orientation="Horizontal">
+                                        <fa:FontAwesome Icon="Exchange" FontSize="11" Foreground="#FF69B4" Margin="0,0,5,0"/>
+                                        <TextBlock Text="Ratio: " FontSize="11"
+                                                  Foreground="{StaticResource TextSecondaryBrush}"/>
+                                        <TextBlock Text="{Binding RatioFormatted}" FontSize="11" FontWeight="SemiBold"
+                                                  Foreground="#FF69B4"/>
+                                    </StackPanel>
+                                </Border>
                             </Grid>
                         </Grid>
                     </DataTemplate>
@@ -295,21 +374,42 @@
             </ListView>
 
             <!-- Status Bar -->
-            <Border Grid.Row="3" Background="{StaticResource PrimaryBrush}" CornerRadius="0,0,16,16" Padding="20,10">
+            <Border Grid.Row="3" Background="{StaticResource PrimaryBrush}" CornerRadius="0,0,16,16" Padding="20,12">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
-                    <TextBlock x:Name="StatusText" Text="Ready" Foreground="{StaticResource TextSecondaryBrush}"/>
+                    <StackPanel Grid.Column="0" Orientation="Horizontal">
+                        <fa:FontAwesome Icon="InfoCircle" Foreground="{StaticResource AccentBrush}" FontSize="14" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="StatusText" Text="Ready" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" FontSize="13"/>
+                    </StackPanel>
                     
                     <StackPanel Grid.Column="1" Orientation="Horizontal">
-                        <TextBlock x:Name="QueueStatusText" Text="" Foreground="{StaticResource AccentBrush}" Margin="0,0,20,0"/>
-                        <fa:FontAwesome Icon="ArrowDown" Foreground="{StaticResource SuccessBrush}" Margin="0,0,8,0"/>
-                        <TextBlock x:Name="TotalDownloadSpeed" Text="0 KB/s" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,20,0"/>
-                        <fa:FontAwesome Icon="ArrowUp" Foreground="{StaticResource WarningBrush}" Margin="0,0,8,0"/>
-                        <TextBlock x:Name="TotalUploadSpeed" Text="0 KB/s" Foreground="{StaticResource TextPrimaryBrush}"/>
+                        <!-- Queue Status -->
+                        <Border Background="{StaticResource SecondaryBrush}" CornerRadius="4" Padding="10,6" Margin="0,0,12,0" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal">
+                                <fa:FontAwesome Icon="List" Foreground="{StaticResource AccentBrush}" FontSize="12" Margin="0,0,6,0"/>
+                                <TextBlock x:Name="QueueStatusText" Text="Queue: 0" Foreground="{StaticResource TextPrimaryBrush}" FontSize="12" FontWeight="SemiBold"/>
+                            </StackPanel>
+                        </Border>
+                        
+                        <!-- Total Download Speed -->
+                        <Border Background="#1E3A2E" CornerRadius="4" Padding="10,6" Margin="0,0,12,0" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal">
+                                <fa:FontAwesome Icon="ArrowDown" Foreground="{StaticResource SuccessBrush}" FontSize="12" Margin="0,0,6,0"/>
+                                <TextBlock x:Name="TotalDownloadSpeed" Text="0 KB/s" Foreground="{StaticResource SuccessBrush}" FontSize="12" FontWeight="Bold"/>
+                            </StackPanel>
+                        </Border>
+                        
+                        <!-- Total Upload Speed -->
+                        <Border Background="#3A2E1E" CornerRadius="4" Padding="10,6" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal">
+                                <fa:FontAwesome Icon="ArrowUp" Foreground="{StaticResource WarningBrush}" FontSize="12" Margin="0,0,6,0"/>
+                                <TextBlock x:Name="TotalUploadSpeed" Text="0 KB/s" Foreground="{StaticResource WarningBrush}" FontSize="12" FontWeight="Bold"/>
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </Grid>
             </Border>

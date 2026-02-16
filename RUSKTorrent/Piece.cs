@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 
 namespace RuSkraping.RUSKTorrent;
 
@@ -16,6 +17,12 @@ public class Piece
     public List<Block> Blocks { get; }
     public bool IsComplete => Blocks.All(b => b.IsReceived);
     public bool IsVerified { get; private set; }
+
+    /// <summary>
+    /// Atomic flag: set to 1 by the first worker that completes and verifies this piece.
+    /// Prevents duplicate writes in endgame mode where multiple peers download the same piece.
+    /// </summary>
+    private int _writtenToDisk; // 0 = not written, 1 = written (atomic via Interlocked)
     
     private readonly object _lock = new object();
 
@@ -83,8 +90,9 @@ public class Piece
 
     /// <summary>
     /// Gets all piece data by concatenating all blocks.
+    /// Returns null if any block data has been freed (endgame race condition).
     /// </summary>
-    public byte[] GetPieceData()
+    public byte[]? GetPieceData()
     {
         lock (_lock)
         {
@@ -94,7 +102,9 @@ public class Piece
             byte[] pieceData = new byte[Length];
             foreach (var block in Blocks)
             {
-                Array.Copy(block.Data!, 0, pieceData, block.Offset, block.Length);
+                if (block.Data == null)
+                    return null; // Block data already freed by another worker
+                Array.Copy(block.Data, 0, pieceData, block.Offset, block.Length);
             }
             return pieceData;
         }
@@ -110,13 +120,30 @@ public class Piece
             if (!IsComplete)
                 return false;
 
-            byte[] pieceData = GetPieceData();
+            // If already verified, don't re-verify (saves CPU + avoids null block data)
+            if (IsVerified)
+                return true;
+
+            byte[]? pieceData = GetPieceData();
+            if (pieceData == null)
+                return false; // Block data freed by another worker (endgame race)
+
             using var sha1 = System.Security.Cryptography.SHA1.Create();
             byte[] computedHash = sha1.ComputeHash(pieceData);
 
             IsVerified = computedHash.SequenceEqual(Hash);
             return IsVerified;
         }
+    }
+
+    /// <summary>
+    /// Atomically claims the right to write this piece to disk.
+    /// Returns true for EXACTLY ONE caller; all others get false.
+    /// Used in endgame mode to prevent multiple workers writing the same piece.
+    /// </summary>
+    public bool TryClaimForWrite()
+    {
+        return Interlocked.CompareExchange(ref _writtenToDisk, 1, 0) == 0;
     }
 
     /// <summary>
@@ -131,6 +158,7 @@ public class Piece
                 block.Reset();
             }
             IsVerified = false;
+            Interlocked.Exchange(ref _writtenToDisk, 0);
         }
     }
 
