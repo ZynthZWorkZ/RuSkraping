@@ -8,28 +8,25 @@ using RuSkraping.Models;
 namespace RuSkraping;
 
 /// <summary>
-/// Manages cookie storage and retrieval
+/// Manages browser session storage (cookies + User-Agent from WebView2).
 /// </summary>
 public static class CookieStorage
 {
-    private static readonly string CookiesFilePath = Path.Combine(
+    private static readonly string AppDataFolder = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-        "RuSkraping",
-        "cookies.json"
-    );
+        "RuSkraping");
+
+    private static readonly string SessionFilePath = Path.Combine(AppDataFolder, "session.json");
+    private static readonly string LegacyCookiesFilePath = Path.Combine(AppDataFolder, "cookies.json");
 
     /// <summary>
-    /// Saves cookies to file
+    /// Saves a full browser session (cookies + User-Agent).
     /// </summary>
-    public static void SaveCookies(List<CookieData> cookies)
+    public static void SaveSession(BrowserSession session)
     {
         try
         {
-            var directory = Path.GetDirectoryName(CookiesFilePath);
-            if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
+            EnsureDirectoryExists();
 
             var options = new JsonSerializerOptions
             {
@@ -37,48 +34,50 @@ public static class CookieStorage
                 Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
             };
 
-            var json = JsonSerializer.Serialize(cookies, options);
-            File.WriteAllText(CookiesFilePath, json);
+            var json = JsonSerializer.Serialize(session, options);
+            File.WriteAllText(SessionFilePath, json);
+
+            // Keep legacy file in sync for any external tooling
+            var cookiesJson = JsonSerializer.Serialize(session.Cookies, options);
+            File.WriteAllText(LegacyCookiesFilePath, cookiesJson);
         }
         catch (Exception ex)
         {
-            throw new Exception($"Failed to save cookies: {ex.Message}", ex);
+            throw new Exception($"Failed to save session: {ex.Message}", ex);
         }
     }
 
     /// <summary>
-    /// Loads cookies from file
+    /// Loads the browser session, falling back to legacy cookies.json if needed.
     /// </summary>
-    public static List<CookieData>? LoadCookies()
+    public static BrowserSession? LoadSession()
     {
         try
         {
-            if (!File.Exists(CookiesFilePath))
+            if (File.Exists(SessionFilePath))
             {
-                return null;
-            }
-
-            var json = File.ReadAllText(CookiesFilePath);
-            var cookies = JsonSerializer.Deserialize<List<CookieData>>(json);
-            
-            // Check if cookies are expired
-            if (cookies != null)
-            {
-                var now = DateTime.UtcNow;
-                var validCookies = cookies.Where(c => 
-                    c.Session || 
-                    (c.Expires.HasValue && c.Expires.Value > now)
-                ).ToList();
-                
-                if (validCookies.Count != cookies.Count)
+                var json = File.ReadAllText(SessionFilePath);
+                var session = JsonSerializer.Deserialize<BrowserSession>(json);
+                if (session != null)
                 {
-                    // Some cookies expired, save the valid ones
-                    SaveCookies(validCookies);
-                    return validCookies.Count > 0 ? validCookies : null;
+                    session = FilterExpiredSession(session);
+                    if (session.Cookies.Count == 0)
+                        return null;
+
+                    return session;
                 }
             }
-            
-            return cookies;
+
+            var legacyCookies = LoadLegacyCookies();
+            if (legacyCookies == null || legacyCookies.Count == 0)
+                return null;
+
+            return new BrowserSession
+            {
+                Cookies = legacyCookies,
+                UserAgent = string.Empty,
+                ExportedAt = DateTime.UtcNow
+            };
         }
         catch (Exception)
         {
@@ -87,30 +86,82 @@ public static class CookieStorage
     }
 
     /// <summary>
-    /// Checks if valid cookies exist
+    /// Loads cookies from the current session.
     /// </summary>
-    public static bool HasValidCookies()
+    public static List<CookieData>? LoadCookies()
     {
-        var cookies = LoadCookies();
-        return cookies != null && cookies.Count > 0;
+        return LoadSession()?.Cookies;
     }
 
     /// <summary>
-    /// Deletes saved cookies
+    /// Saves cookies only (legacy compatibility).
+    /// </summary>
+    public static void SaveCookies(List<CookieData> cookies)
+    {
+        var session = LoadSession() ?? new BrowserSession();
+        session.Cookies = cookies;
+        SaveSession(session);
+    }
+
+    /// <summary>
+    /// Checks if a valid session exists.
+    /// </summary>
+    public static bool HasValidCookies()
+    {
+        var session = LoadSession();
+        return session != null && session.Cookies.Count > 0;
+    }
+
+    /// <summary>
+    /// Deletes saved session and cookies.
     /// </summary>
     public static void DeleteCookies()
     {
         try
         {
-            if (File.Exists(CookiesFilePath))
-            {
-                File.Delete(CookiesFilePath);
-            }
+            if (File.Exists(SessionFilePath))
+                File.Delete(SessionFilePath);
+
+            if (File.Exists(LegacyCookiesFilePath))
+                File.Delete(LegacyCookiesFilePath);
         }
         catch (Exception ex)
         {
-            throw new Exception($"Failed to delete cookies: {ex.Message}", ex);
+            throw new Exception($"Failed to delete session: {ex.Message}", ex);
         }
     }
-}
 
+    private static List<CookieData>? LoadLegacyCookies()
+    {
+        if (!File.Exists(LegacyCookiesFilePath))
+            return null;
+
+        var json = File.ReadAllText(LegacyCookiesFilePath);
+        var cookies = JsonSerializer.Deserialize<List<CookieData>>(json);
+        if (cookies == null)
+            return null;
+
+        var now = DateTime.UtcNow;
+        return cookies.Where(c =>
+            c.Session ||
+            (c.Expires.HasValue && c.Expires.Value > now)
+        ).ToList();
+    }
+
+    private static BrowserSession FilterExpiredSession(BrowserSession session)
+    {
+        var now = DateTime.UtcNow;
+        session.Cookies = session.Cookies.Where(c =>
+            c.Session ||
+            (c.Expires.HasValue && c.Expires.Value > now)
+        ).ToList();
+
+        return session;
+    }
+
+    private static void EnsureDirectoryExists()
+    {
+        if (!Directory.Exists(AppDataFolder))
+            Directory.CreateDirectory(AppDataFolder);
+    }
+}

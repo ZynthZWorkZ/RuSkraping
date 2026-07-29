@@ -13,15 +13,19 @@ using RuSkraping.Models;
 namespace RuSkraping.Services;
 
 /// <summary>
-/// Service for searching RuTracker using HTTP requests (no Selenium/ChromeDriver needed)
-/// Based on rusearch implementation
+/// Service for searching RuTracker using HTTP requests.
+/// Uses cookies + User-Agent exported from WebView2 for Cloudflare compatibility.
 /// </summary>
 public class RuTrackerSearchService : IDisposable
 {
     private readonly HttpClient _httpClient;
     private readonly CookieContainer _cookieContainer;
     private const string BaseUrl = "https://rutracker.org";
-    private bool _disposed = false;
+    private const string DefaultUserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+
+    private string _userAgent = DefaultUserAgent;
+    private bool _disposed;
 
     public RuTrackerSearchService()
     {
@@ -33,38 +37,45 @@ public class RuTrackerSearchService : IDisposable
         };
 
         _httpClient = new HttpClient(handler);
-        _httpClient.DefaultRequestHeaders.Add("User-Agent", 
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0");
-        _httpClient.DefaultRequestHeaders.Add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-        _httpClient.DefaultRequestHeaders.Add("Accept-Language", "en-US,en;q=0.9");
-        _httpClient.DefaultRequestHeaders.Add("Referer", $"{BaseUrl}/forum/index.php");
-        _httpClient.DefaultRequestHeaders.Add("Origin", BaseUrl);
+        ApplyDefaultHeaders();
 
-        // Register Windows-1251 encoding (required for RuTracker)
         Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
     }
 
     /// <summary>
-    /// Sets authentication cookies for the search requests
+    /// Configures HttpClient with cookies and User-Agent from a WebView2 session.
+    /// </summary>
+    public void ConfigureSession(BrowserSession session)
+    {
+        if (!string.IsNullOrWhiteSpace(session.UserAgent))
+            _userAgent = session.UserAgent;
+
+        ApplyDefaultHeaders();
+        SetCookies(session.Cookies);
+    }
+
+    /// <summary>
+    /// Sets authentication cookies for the search requests.
     /// </summary>
     public void SetCookies(List<CookieData> cookies)
     {
         var rutrackerUri = new Uri(BaseUrl);
-        
+
         foreach (var cookie in cookies)
         {
             try
             {
-                var netCookie = new Cookie(cookie.Name, cookie.Value, cookie.Path, cookie.Domain)
+                var domain = string.IsNullOrWhiteSpace(cookie.Domain) ? ".rutracker.org" : cookie.Domain;
+                var path = string.IsNullOrWhiteSpace(cookie.Path) ? "/" : cookie.Path;
+
+                var netCookie = new Cookie(cookie.Name, cookie.Value, path, domain)
                 {
                     Secure = cookie.Secure,
                     HttpOnly = cookie.HttpOnly
                 };
 
                 if (cookie.Expires.HasValue)
-                {
                     netCookie.Expires = cookie.Expires.Value;
-                }
 
                 _cookieContainer.Add(rutrackerUri, netCookie);
             }
@@ -72,6 +83,50 @@ public class RuTrackerSearchService : IDisposable
             {
                 System.Diagnostics.Debug.WriteLine($"Warning: Could not add cookie {cookie.Name}: {ex.Message}");
             }
+        }
+    }
+
+    private void ApplyDefaultHeaders()
+    {
+        _httpClient.DefaultRequestHeaders.Clear();
+        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", _userAgent);
+        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8");
+        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
+        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate, br");
+        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Cache-Control", "no-cache");
+        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Pragma", "no-cache");
+        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Upgrade-Insecure-Requests", "1");
+        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("sec-ch-ua", "\"Chromium\";v=\"131\", \"Microsoft Edge\";v=\"131\", \"Not_A Brand\";v=\"99\"");
+        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("sec-ch-ua-mobile", "?0");
+        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("sec-ch-ua-platform", "\"Windows\"");
+    }
+
+    private static void ApplyBrowserHeaders(HttpRequestMessage request, string referer)
+    {
+        request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8");
+        request.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
+        request.Headers.TryAddWithoutValidation("Referer", referer);
+        request.Headers.TryAddWithoutValidation("Origin", BaseUrl);
+        request.Headers.TryAddWithoutValidation("Upgrade-Insecure-Requests", "1");
+        request.Headers.TryAddWithoutValidation("sec-fetch-dest", "document");
+        request.Headers.TryAddWithoutValidation("sec-fetch-mode", "navigate");
+        request.Headers.TryAddWithoutValidation("sec-fetch-site", "same-origin");
+        request.Headers.TryAddWithoutValidation("sec-fetch-user", "?1");
+    }
+
+    private static void ValidateResponse(HttpResponseMessage response, string html)
+    {
+        if (response.StatusCode == HttpStatusCode.Forbidden ||
+            response.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            throw new CloudflareBlockedException(
+                "Cloudflare blocked the request. Please open Login and refresh your session.");
+        }
+
+        if (RuTrackerBrowserService.IsCloudflareChallengeHtml(html))
+        {
+            throw new CloudflareBlockedException(
+                "Cloudflare verification required. Please open Login and complete the browser check.");
         }
     }
 
@@ -99,19 +154,18 @@ public class RuTrackerSearchService : IDisposable
             Encoding.UTF8, 
             "application/x-www-form-urlencoded");
 
-        // Send initial request
         System.Diagnostics.Debug.WriteLine($"Sending search request to: {initialUrl}");
-        var response = await _httpClient.PostAsync(initialUrl, content, cancellationToken);
-        
-        System.Diagnostics.Debug.WriteLine($"Response status: {response.StatusCode}");
-        
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new Exception($"Search request failed: {response.StatusCode}");
-        }
+        using var initialRequest = new HttpRequestMessage(HttpMethod.Post, initialUrl) { Content = content };
+        ApplyBrowserHeaders(initialRequest, $"{BaseUrl}/forum/index.php");
+        var response = await _httpClient.SendAsync(initialRequest, cancellationToken);
 
-        // Get and decode content
+        System.Diagnostics.Debug.WriteLine($"Response status: {response.StatusCode}");
+
         string decodedContent = await DecodeResponseAsync(response);
+        ValidateResponse(response, decodedContent);
+
+        if (!response.IsSuccessStatusCode)
+            throw new Exception($"Search request failed: {response.StatusCode}");
         System.Diagnostics.Debug.WriteLine($"Response length: {decodedContent.Length} characters");
 
         // Extract search_id from pagination links
@@ -145,20 +199,16 @@ public class RuTrackerSearchService : IDisposable
                 string paginationUrl = $"{BaseUrl}/forum/tracker.php?search_id={searchId}&start={startOffset}&nm={Uri.EscapeDataString(searchQuery)}";
 
                 var request = new HttpRequestMessage(HttpMethod.Get, paginationUrl);
-                request.Headers.Add("Accept", "text/html");
-                request.Headers.Add("Accept-Encoding", "identity");
-                request.Headers.Add("Accept-Language", "en-US,en;q=0.9");
-                request.Headers.Add("Referer", $"{BaseUrl}/forum/tracker.php?nm={Uri.EscapeDataString(searchQuery)}");
-                request.Headers.Add("Upgrade-Insecure-Requests", "1");
+                ApplyBrowserHeaders(request, $"{BaseUrl}/forum/tracker.php?nm={Uri.EscapeDataString(searchQuery)}");
+                request.Headers.TryAddWithoutValidation("Accept-Encoding", "identity");
 
                 var pageResponse = await _httpClient.SendAsync(request, cancellationToken);
 
-                if (!pageResponse.IsSuccessStatusCode)
-                {
-                    break;
-                }
-
                 string pageContent = await DecodeResponseAsync(pageResponse);
+                ValidateResponse(pageResponse, pageContent);
+
+                if (!pageResponse.IsSuccessStatusCode)
+                    break;
 
                 // Parse results from this page
                 int resultsBefore = allResults.Count;
@@ -341,24 +391,18 @@ public class RuTrackerSearchService : IDisposable
 
             // Create request
             var request = new HttpRequestMessage(HttpMethod.Get, viewTopicUrl);
-            request.Headers.Add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-            request.Headers.Add("Accept-Encoding", "identity");
-            request.Headers.Add("Accept-Language", "en-US,en;q=0.9");
-            request.Headers.Add("Referer", $"{BaseUrl}/forum/tracker.php");
-            request.Headers.Add("Cache-Control", "max-age=0");
-            request.Headers.Add("Upgrade-Insecure-Requests", "1");
+            ApplyBrowserHeaders(request, $"{BaseUrl}/forum/tracker.php");
+            request.Headers.TryAddWithoutValidation("Accept-Encoding", "identity");
 
-            // Send request
             var response = await _httpClient.SendAsync(request, cancellationToken);
-            
+            string htmlContent = await DecodeResponseAsync(response);
+            ValidateResponse(response, htmlContent);
+
             if (!response.IsSuccessStatusCode)
             {
                 System.Diagnostics.Debug.WriteLine($"Failed to fetch details for topic {topicId}: {response.StatusCode}");
                 return (magnetUrl, imageUrl, description);
             }
-
-            // Decode response
-            string htmlContent = await DecodeResponseAsync(response);
 
             // Extract magnet URL
             magnetUrl = ExtractMagnetUrl(htmlContent);
@@ -541,14 +585,22 @@ public class RuTrackerSearchService : IDisposable
     public async Task<byte[]> DownloadTorrentAsync(string downloadUrl, CancellationToken cancellationToken = default)
     {
         var request = new HttpRequestMessage(HttpMethod.Get, downloadUrl);
-        request.Headers.Add("Referer", $"{BaseUrl}/forum/tracker.php");
-        request.Headers.Add("Accept", "*/*");
-        request.Headers.Add("Accept-Encoding", "identity");
+        ApplyBrowserHeaders(request, $"{BaseUrl}/forum/tracker.php");
+        request.Headers.TryAddWithoutValidation("Accept", "*/*");
+        request.Headers.TryAddWithoutValidation("Accept-Encoding", "identity");
 
         var response = await _httpClient.SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
 
-        return await response.Content.ReadAsByteArrayAsync(cancellationToken);
+        if (response.Content.Headers.ContentType?.MediaType?.Contains("html", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            var encoding1251 = Encoding.GetEncoding(1251);
+            var html = encoding1251.GetString(bytes);
+            ValidateResponse(response, html);
+        }
+
+        response.EnsureSuccessStatusCode();
+        return bytes;
     }
 
     public void Dispose()

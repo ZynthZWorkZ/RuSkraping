@@ -33,17 +33,14 @@ public partial class MainWindow : Window
         ResultsListView.ItemsSource = searchResults;
         pauseEvent = new ManualResetEvent(true);
         
-        // Initialize search service (no ChromeDriver needed!)
+        // Initialize search service with WebView2-exported session
         try
         {
             searchService = new RuTrackerSearchService();
-            
-            // Load cookies and set them in the service
-            var cookies = CookieStorage.LoadCookies();
-            if (cookies != null && cookies.Count > 0)
-            {
-                searchService.SetCookies(cookies);
-            }
+
+            var session = CookieStorage.LoadSession();
+            if (session != null)
+                searchService.ConfigureSession(session);
         }
         catch (Exception ex)
         {
@@ -53,8 +50,7 @@ public partial class MainWindow : Window
         }
     }
 
-    // ChromeDriver initialization removed - no longer needed for search!
-    // Only LoginWindow uses ChromeDriver now for authentication
+    // ChromeDriver removed — login uses embedded WebView2, search uses HttpClient with exported session.
 
     private async void SearchButton_Click(object sender, RoutedEventArgs e)
     {
@@ -154,50 +150,43 @@ public partial class MainWindow : Window
 
         try
         {
-            // Check for valid cookies first
-            List<Models.CookieData>? savedCookies = CookieStorage.LoadCookies();
-            if (savedCookies == null || savedCookies.Count == 0)
+            // Check for valid session first
+            var savedSession = CookieStorage.LoadSession();
+            if (savedSession == null || savedSession.Cookies.Count == 0)
             {
-                // No valid cookies, need to login
                 bool loginSuccess = false;
                 await Dispatcher.InvokeAsync(() =>
                 {
                     var loginWindow = new LoginWindow();
                     if (loginWindow.ShowDialog() == true && loginWindow.LoginSuccessful)
-                    {
                         loginSuccess = true;
-                    }
                 });
-                
+
                 if (!loginSuccess)
                 {
                     await Dispatcher.InvokeAsync(() =>
                     {
                         StatusText.Text = "Login required to perform search.";
-                        MessageBox.Show("Login is required to perform searches. Please login and try again.", 
+                        MessageBox.Show("Login is required to perform searches. Please login and try again.",
                             "Login Required", MessageBoxButton.OK, MessageBoxImage.Information);
                     });
                     return;
                 }
-                
-                // Reload cookies after successful login
-                savedCookies = CookieStorage.LoadCookies();
-                if (savedCookies == null || savedCookies.Count == 0)
+
+                savedSession = CookieStorage.LoadSession();
+                if (savedSession == null || savedSession.Cookies.Count == 0)
                 {
                     await Dispatcher.InvokeAsync(() =>
                     {
-                        StatusText.Text = "Failed to load cookies after login.";
-                        MessageBox.Show("Failed to load cookies after login. Please try again.", 
+                        StatusText.Text = "Failed to load session after login.";
+                        MessageBox.Show("Failed to load session after login. Please try again.",
                             "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                     });
                     return;
                 }
-                
-                // Reinitialize search service with new cookies
+
                 if (searchService != null)
-                {
-                    searchService.SetCookies(savedCookies);
-                }
+                    searchService.ConfigureSession(savedSession);
             }
 
             // Get search text from UI
@@ -251,6 +240,21 @@ public partial class MainWindow : Window
                 StatusText.Text = "Search cancelled.";
             });
         }
+        catch (CloudflareBlockedException cfEx)
+        {
+            await Dispatcher.InvokeAsync(async () =>
+            {
+                StatusText.Text = "Session expired — please log in again.";
+                var retry = MessageBox.Show(
+                    $"{cfEx.Message}\n\nOpen login now?",
+                    "Cloudflare Blocked",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+
+                if (retry == MessageBoxResult.Yes && await PromptReLoginAsync())
+                    StatusText.Text = "Session refreshed. Try your search again.";
+            });
+        }
         catch (Exception ex)
         {
             await Dispatcher.InvokeAsync(() =>
@@ -271,7 +275,7 @@ public partial class MainWindow : Window
         }
     }
 
-    // Old Selenium-based methods removed - no longer needed with HTTP-based search!
+    // Search uses HttpClient with WebView2-exported session cookies.
 
     protected override void OnClosing(CancelEventArgs e)
     {
@@ -403,30 +407,35 @@ public partial class MainWindow : Window
     /// <summary>
     /// Checks if cookies are valid and prompts for login if needed
     /// </summary>
+    private Task<bool> PromptReLoginAsync()
+    {
+        var loginWindow = new LoginWindow();
+        if (loginWindow.ShowDialog() == true && loginWindow.LoginSuccessful)
+        {
+            var session = CookieStorage.LoadSession();
+            if (session != null && searchService != null)
+                searchService.ConfigureSession(session);
+
+            return Task.FromResult(true);
+        }
+
+        return Task.FromResult(false);
+    }
+
     private async Task<bool> EnsureValidCookiesAsync()
     {
         if (!CookieStorage.HasValidCookies())
-        {
-            // Show login window
-            var loginWindow = new LoginWindow();
-            var result = await Dispatcher.InvokeAsync(() => loginWindow.ShowDialog());
-            
-            if (result == true && loginWindow.LoginSuccessful)
-            {
-                return true;
-            }
-            return false;
-        }
+            return await PromptReLoginAsync();
+
         return true;
     }
 
     private async void LoginButton_Click(object sender, RoutedEventArgs e)
     {
-        var loginWindow = new LoginWindow();
-        if (loginWindow.ShowDialog() == true && loginWindow.LoginSuccessful)
+        if (await PromptReLoginAsync())
         {
-            StatusText.Text = "Login successful! Cookies have been saved.";
-            MessageBox.Show("Login successful! Your cookies have been saved.", 
+            StatusText.Text = "Login successful! Session saved.";
+            MessageBox.Show("Login successful! Your browser session has been saved.",
                 "Login Success", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         else
@@ -437,42 +446,40 @@ public partial class MainWindow : Window
 
     private void CheckAuthButton_Click(object sender, RoutedEventArgs e)
     {
-        var cookies = CookieStorage.LoadCookies();
-        if (cookies != null && cookies.Count > 0)
+        var session = CookieStorage.LoadSession();
+        if (session != null && session.Cookies.Count > 0)
         {
-            var validCookies = cookies.Where(c => 
-                c.Session || 
-                (c.Expires.HasValue && c.Expires.Value > DateTime.UtcNow)
-            ).ToList();
-            
-            if (validCookies.Count > 0)
-            {
-                StatusText.Text = $"Authentication valid. {validCookies.Count} active cookies.";
-                MessageBox.Show($"Authentication is valid!\n\nActive cookies: {validCookies.Count}\nTotal cookies: {cookies.Count}", 
-                    "Authentication Status", MessageBoxButton.OK, MessageBoxImage.Information);
-            }
-            else
-            {
-                StatusText.Text = "All cookies have expired. Please login again.";
-                MessageBox.Show("All cookies have expired. Please login again.", 
-                    "Authentication Expired", MessageBoxButton.OK, MessageBoxImage.Warning);
-            }
+            var hasCf = session.Cookies.Any(c => c.Name == "cf_clearance");
+            var hasLogin = session.Cookies.Any(c => c.Name == "bb_session" || c.Name == "bb_data");
+            var uaPreview = string.IsNullOrWhiteSpace(session.UserAgent)
+                ? "(not set — re-login recommended)"
+                : session.UserAgent.Length > 60 ? session.UserAgent[..60] + "..." : session.UserAgent;
+
+            StatusText.Text = $"Session valid. {session.Cookies.Count} cookies.";
+            MessageBox.Show(
+                $"Session is valid!\n\n" +
+                $"Cookies: {session.Cookies.Count}\n" +
+                $"Cloudflare clearance: {(hasCf ? "Yes" : "No")}\n" +
+                $"RuTracker login: {(hasLogin ? "Yes" : "No")}\n" +
+                $"User-Agent: {uaPreview}\n" +
+                $"Exported: {session.ExportedAt:u}",
+                "Session Status", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         else
         {
-            StatusText.Text = "No cookies found. Please login.";
-            MessageBox.Show("No cookies found. Please login to authenticate.", 
+            StatusText.Text = "No session found. Please login.";
+            MessageBox.Show("No session found. Please login to authenticate.",
                 "Not Authenticated", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
     private void ExportCookiesButton_Click(object sender, RoutedEventArgs e)
     {
-        var cookies = CookieStorage.LoadCookies();
-        if (cookies == null || cookies.Count == 0)
+        var session = CookieStorage.LoadSession();
+        if (session == null || session.Cookies.Count == 0)
         {
-            MessageBox.Show("No cookies to export. Please login first.", 
-                "No Cookies", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show("No session to export. Please login first.",
+                "No Session", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -481,7 +488,7 @@ public partial class MainWindow : Window
             var saveDialog = new Microsoft.Win32.SaveFileDialog
             {
                 Filter = "JSON files (*.json)|*.json|All files (*.*)|*.*",
-                FileName = "rutracker_cookies.json",
+                FileName = "rutracker_session.json",
                 DefaultExt = "json"
             };
 
@@ -493,7 +500,7 @@ public partial class MainWindow : Window
                     Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
                 };
 
-                var json = System.Text.Json.JsonSerializer.Serialize(cookies, options);
+                var json = System.Text.Json.JsonSerializer.Serialize(session, options);
                 File.WriteAllText(saveDialog.FileName, json);
                 
                 StatusText.Text = $"Cookies exported to {Path.GetFileName(saveDialog.FileName)}";

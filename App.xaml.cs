@@ -35,10 +35,6 @@ public partial class App : Application
             
             if (loginResult == true && loginWindow.LoginSuccessful)
             {
-                // Login successful, wait a moment for ChromeDriver to fully close
-                System.Threading.Thread.Sleep(1000);
-                
-                // Login successful, continue to main window
                 var mainWindow = new MainWindow();
                 mainWindow.Show();
             }

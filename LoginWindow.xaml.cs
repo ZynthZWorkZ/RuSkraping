@@ -1,66 +1,180 @@
-using System;
 using System.Windows;
 using System.Windows.Input;
+using RuSkraping.Models;
 using RuSkraping.Services;
 
 namespace RuSkraping;
 
-/// <summary>
-/// Interaction logic for LoginWindow.xaml
-/// </summary>
 public partial class LoginWindow : Window
 {
-    public string Username { get; private set; } = string.Empty;
-    public string Password { get; private set; } = string.Empty;
-    public bool LoginSuccessful { get; private set; } = false;
-    public List<Models.CookieData>? Cookies { get; private set; }
+    private readonly RuTrackerLoginService _loginService = new();
+    private bool _browserReady;
+
+    public bool LoginSuccessful { get; private set; }
+    public BrowserSession? Session { get; private set; }
+    public List<CookieData>? Cookies => Session?.Cookies;
 
     public LoginWindow()
     {
         InitializeComponent();
-        
-        // Try to load saved credentials
+
         var credentials = CredentialManager.LoadCredentials();
         if (credentials.HasValue)
-        {
             UsernameTextBox.Text = credentials.Value.Username;
-            // Don't auto-fill password for security
-        }
-        
-        // Set focus to username if empty, otherwise password
-        if (string.IsNullOrEmpty(UsernameTextBox.Text))
+    }
+
+    private async void Window_Loaded(object sender, RoutedEventArgs e)
+    {
+        StatusText.Text = "Starting browser...";
+
+        try
         {
-            UsernameTextBox.Focus();
+            await _loginService.InitializeBrowserAsync(BrowserView);
+            await _loginService.NavigateToLoginAsync(BrowserView);
+            _browserReady = true;
+            StatusText.Text = "Waiting for Cloudflare check and login...";
         }
-        else
+        catch (Exception ex)
         {
-            PasswordBox.Focus();
+            StatusText.Text = "Failed to start browser.";
+            MessageBox.Show(
+                $"Could not initialize WebView2 browser.\n\n{ex.Message}\n\n" +
+                "Make sure the Microsoft Edge WebView2 Runtime is installed.",
+                "Browser Error",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
         }
-        
-        // Handle Enter key
-        UsernameTextBox.KeyDown += (s, e) =>
+    }
+
+    private async void AutoFillButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_browserReady)
         {
-            if (e.Key == Key.Enter)
+            MessageBox.Show("Browser is still loading. Please wait.", "Not Ready",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var username = UsernameTextBox.Text.Trim();
+        var password = PasswordBox.Password;
+
+        if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(password))
+        {
+            MessageBox.Show("Enter username and password to auto-fill.", "Validation",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        try
+        {
+            AutoFillButton.IsEnabled = false;
+            StatusText.Text = "Filling login form...";
+
+            await RuTrackerBrowserService.AutoFillCredentialsAsync(BrowserView, username, password);
+            StatusText.Text = "Credentials filled. Complete any Cloudflare check, then click Save & Continue.";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Auto-fill failed: {ex.Message}", "Error",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            AutoFillButton.IsEnabled = true;
+        }
+    }
+
+    private async void ContinueButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_browserReady)
+        {
+            MessageBox.Show("Browser is still loading. Please wait.", "Not Ready",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        ContinueButton.IsEnabled = false;
+        CancelButton.IsEnabled = false;
+        AutoFillButton.IsEnabled = false;
+        StatusText.Text = "Saving session...";
+
+        try
+        {
+            var session = await _loginService.ExportSessionAsync(BrowserView);
+            var loggedIn = await _loginService.IsLoggedInAsync(BrowserView);
+            var hasCf = await _loginService.HasCloudflareClearanceAsync(BrowserView);
+
+            if (session.Cookies.Count == 0)
             {
-                PasswordBox.Focus();
+                MessageBox.Show("No cookies found. Please log in to RuTracker first.",
+                    "Not Logged In", MessageBoxButton.OK, MessageBoxImage.Warning);
+                StatusText.Text = "No session cookies found.";
+                return;
             }
-        };
-        
-        PasswordBox.KeyDown += (s, e) =>
-        {
-            if (e.Key == Key.Enter)
+
+            if (!loggedIn)
             {
-                LoginButton_Click(LoginButton, new RoutedEventArgs());
+                var proceed = MessageBox.Show(
+                    "RuTracker login was not detected.\n\n" +
+                    "You can continue anyway if you finished the Cloudflare check, " +
+                    "but search may fail without a valid bb_session cookie.\n\nContinue anyway?",
+                    "Login Not Detected",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+
+                if (proceed != MessageBoxResult.Yes)
+                {
+                    StatusText.Text = "Please log in, then click Save & Continue.";
+                    return;
+                }
             }
-        };
+
+            if (!hasCf)
+            {
+                var proceed = MessageBox.Show(
+                    "Cloudflare clearance cookie (cf_clearance) was not found.\n\n" +
+                    "HTTP search may be blocked. Complete the Cloudflare check in the browser first.\n\nContinue anyway?",
+                    "Cloudflare Warning",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+
+                if (proceed != MessageBoxResult.Yes)
+                {
+                    StatusText.Text = "Complete the Cloudflare check, then try again.";
+                    return;
+                }
+            }
+
+            CookieStorage.SaveSession(session);
+            Session = session;
+            LoginSuccessful = true;
+
+            var username = UsernameTextBox.Text.Trim();
+            var password = PasswordBox.Password;
+            if (!string.IsNullOrEmpty(username) && !string.IsNullOrEmpty(password))
+                CredentialManager.SaveCredentials(username, password);
+
+            DialogResult = true;
+            Close();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Failed to save session: {ex.Message}", "Error",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            StatusText.Text = "Failed to save session.";
+        }
+        finally
+        {
+            ContinueButton.IsEnabled = true;
+            CancelButton.IsEnabled = true;
+            AutoFillButton.IsEnabled = true;
+        }
     }
 
     private void Grid_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (e.LeftButton == MouseButtonState.Pressed)
-        {
             DragMove();
-        }
     }
 
     private void CloseButton_Click(object sender, RoutedEventArgs e)
@@ -74,153 +188,4 @@ public partial class LoginWindow : Window
         DialogResult = false;
         Close();
     }
-
-    private async void LoginButton_Click(object sender, RoutedEventArgs e)
-    {
-        Username = UsernameTextBox.Text.Trim();
-        Password = PasswordBox.Password;
-
-        if (string.IsNullOrEmpty(Username))
-        {
-            MessageBox.Show("Please enter your username.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
-            UsernameTextBox.Focus();
-            return;
-        }
-
-        if (string.IsNullOrEmpty(Password))
-        {
-            MessageBox.Show("Please enter your password.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
-            PasswordBox.Focus();
-            return;
-        }
-
-        // Disable UI during login
-        LoginButton.IsEnabled = false;
-        ManualLoginButton.IsEnabled = false;
-        CancelButton.IsEnabled = false;
-        UsernameTextBox.IsEnabled = false;
-        PasswordBox.IsEnabled = false;
-        StatusText.Text = "Logging in... This may take a moment...";
-        StatusText.Visibility = Visibility.Visible;
-
-        try
-        {
-            // Perform login
-            var loginService = new RuTrackerLoginService();
-            bool showBrowser = ShowBrowserCheckBox.IsChecked ?? false;
-            var result = await loginService.LoginAsync(Username, Password, showBrowser: showBrowser);
-
-            if (result.Success && result.Cookies.Count > 0)
-            {
-        // Save credentials securely
-        CredentialManager.SaveCredentials(Username, Password);
-                
-                // Save cookies
-                CookieStorage.SaveCookies(result.Cookies);
-                Cookies = result.Cookies;
-        
-        LoginSuccessful = true;
-                StatusText.Text = "Login successful!";
-                
-                await Task.Delay(500); // Brief delay to show success message
-                
-        DialogResult = true;
-        Close();
-            }
-            else
-            {
-                StatusText.Text = "Login failed. Please check your credentials.";
-                StatusText.Visibility = Visibility.Visible;
-                MessageBox.Show("Login failed. Please check your username and password.", 
-                    "Login Failed", MessageBoxButton.OK, MessageBoxImage.Error);
-                
-                // Re-enable UI
-                LoginButton.IsEnabled = true;
-                ManualLoginButton.IsEnabled = true;
-                CancelButton.IsEnabled = true;
-                UsernameTextBox.IsEnabled = true;
-                PasswordBox.IsEnabled = true;
-            }
-        }
-        catch (Exception ex)
-        {
-            StatusText.Text = "An error occurred during login.";
-            StatusText.Visibility = Visibility.Visible;
-            MessageBox.Show($"An error occurred during login: {ex.Message}", 
-                "Login Error", MessageBoxButton.OK, MessageBoxImage.Error);
-            
-            // Re-enable UI
-            LoginButton.IsEnabled = true;
-            ManualLoginButton.IsEnabled = true;
-            CancelButton.IsEnabled = true;
-            UsernameTextBox.IsEnabled = true;
-            PasswordBox.IsEnabled = true;
-        }
-    }
-
-    private async void ManualLoginButton_Click(object sender, RoutedEventArgs e)
-    {
-        // Disable UI during manual login
-        LoginButton.IsEnabled = false;
-        ManualLoginButton.IsEnabled = false;
-        CancelButton.IsEnabled = false;
-        UsernameTextBox.IsEnabled = false;
-        PasswordBox.IsEnabled = false;
-        ShowBrowserCheckBox.IsEnabled = false;
-        StatusText.Text = "Opening browser... Please login manually and click OK when done.";
-        StatusText.Visibility = Visibility.Visible;
-
-        try
-        {
-            // Perform manual login
-            var loginService = new RuTrackerLoginService();
-            var result = await loginService.ManualLoginAsync();
-
-            if (result.Success && result.Cookies.Count > 0)
-            {
-                // Save cookies (no credentials since user logged in manually)
-                CookieStorage.SaveCookies(result.Cookies);
-                Cookies = result.Cookies;
-        
-                LoginSuccessful = true;
-                StatusText.Text = "Manual login successful!";
-                
-                await Task.Delay(500); // Brief delay to show success message
-                
-                DialogResult = true;
-                Close();
-            }
-            else
-            {
-                StatusText.Text = "Manual login was cancelled or failed.";
-                StatusText.Visibility = Visibility.Visible;
-                MessageBox.Show("Manual login was cancelled or no cookies were obtained.", 
-                    "Login Cancelled", MessageBoxButton.OK, MessageBoxImage.Information);
-                
-                // Re-enable UI
-                LoginButton.IsEnabled = true;
-                ManualLoginButton.IsEnabled = true;
-                CancelButton.IsEnabled = true;
-                UsernameTextBox.IsEnabled = true;
-                PasswordBox.IsEnabled = true;
-                ShowBrowserCheckBox.IsEnabled = true;
-            }
-        }
-        catch (Exception ex)
-        {
-            StatusText.Text = "An error occurred during manual login.";
-            StatusText.Visibility = Visibility.Visible;
-            MessageBox.Show($"An error occurred during manual login: {ex.Message}", 
-                "Login Error", MessageBoxButton.OK, MessageBoxImage.Error);
-            
-            // Re-enable UI
-            LoginButton.IsEnabled = true;
-            ManualLoginButton.IsEnabled = true;
-            CancelButton.IsEnabled = true;
-            UsernameTextBox.IsEnabled = true;
-            PasswordBox.IsEnabled = true;
-            ShowBrowserCheckBox.IsEnabled = true;
-        }
-    }
 }
-

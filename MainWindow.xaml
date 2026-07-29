@@ -339,7 +339,7 @@
                                     <TextBlock Text="Export Cookies"/>
                                 </StackPanel>
                             </Button>
-                            <TextBlock Text="🚀 Now using HTTP-based search (no ChromeDriver!)" 
+                            <TextBlock Text="WebView2 login + fast HTTP search" 
                                       Foreground="{StaticResource SuccessBrush}" 
                                       VerticalAlignment="Center"
                                       FontSize="12"
