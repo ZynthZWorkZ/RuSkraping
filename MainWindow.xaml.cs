@@ -473,6 +473,38 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void ClearCacheButton_Click(object sender, RoutedEventArgs e)
+    {
+        var confirm = MessageBox.Show(
+            "Clear saved session and browser profile?\n\n" +
+            "Use this if Cloudflare is not appearing or search is blocked.\n" +
+            "You will need to log in again afterward.",
+            "Clear Cache",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+
+        if (confirm != MessageBoxResult.Yes)
+            return;
+
+        try
+        {
+            var loginService = new RuTrackerLoginService();
+            await loginService.ResetBrowserProfileAsync();
+
+            StatusText.Text = "Cache cleared. Please log in again.";
+            MessageBox.Show(
+                "Cache and session cleared.\n\nClick Login to open the browser and pass Cloudflare again.",
+                "Cache Cleared",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Failed to clear cache: {ex.Message}", "Error",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
     private void ExportCookiesButton_Click(object sender, RoutedEventArgs e)
     {
         var session = CookieStorage.LoadSession();

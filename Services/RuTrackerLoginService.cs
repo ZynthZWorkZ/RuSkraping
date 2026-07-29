@@ -24,6 +24,18 @@ public class RuTrackerLoginService
     public Task<bool> HasCloudflareClearanceAsync(WebView2 webView) =>
         RuTrackerBrowserService.HasCloudflareClearanceAsync(webView);
 
+    public Task ClearBrowserCacheAsync(WebView2 webView, bool clearSavedSession = true) =>
+        RuTrackerBrowserService.ClearBrowserCacheAsync(webView, clearSavedSession);
+
+    public Task ResetBrowserProfileAsync(bool clearSavedSession = true) =>
+        RuTrackerBrowserService.ResetBrowserProfileAsync(clearSavedSession);
+
+    public Task<bool> EnsureValidLandingPageAsync(WebView2 webView) =>
+        RuTrackerBrowserService.EnsureValidLandingPageAsync(webView);
+
+    public Task<bool> IsErrorPageAsync(WebView2 webView) =>
+        RuTrackerBrowserService.IsErrorPageAsync(webView);
+
     public async Task<LoginResult> TryAutoLoginAsync(WebView2 webView, string username, string password)
     {
         await RuTrackerBrowserService.AutoFillCredentialsAsync(webView, username, password);

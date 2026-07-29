@@ -146,16 +146,25 @@
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
                     <TextBlock x:Name="StatusText" Grid.Column="0" VerticalAlignment="Center"
                                Foreground="{StaticResource AccentBrush}" FontSize="12" TextWrapping="Wrap"/>
 
-                    <Button x:Name="CancelButton" Grid.Column="1" Click="CancelButton_Click" Margin="0,0,8,0" MinWidth="100">
+                    <Button x:Name="ClearCacheButton" Grid.Column="1" Click="ClearCacheButton_Click"
+                            Margin="0,0,8,0" MinWidth="110" ToolTip="Clear browser cache to trigger Cloudflare again">
+                        <StackPanel Orientation="Horizontal">
+                            <fa:FontAwesome Icon="Refresh" Margin="0,0,6,0"/>
+                            <TextBlock Text="Clear Cache"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="CancelButton" Grid.Column="2" Click="CancelButton_Click" Margin="0,0,8,0" MinWidth="100">
                         <TextBlock Text="Cancel"/>
                     </Button>
 
-                    <Button x:Name="ContinueButton" Grid.Column="2" Click="ContinueButton_Click" MinWidth="150"
+                    <Button x:Name="ContinueButton" Grid.Column="3" Click="ContinueButton_Click" MinWidth="150"
                             Background="{StaticResource AccentBrush}">
                         <StackPanel Orientation="Horizontal">
                             <fa:FontAwesome Icon="Check" Margin="0,0,8,0"/>

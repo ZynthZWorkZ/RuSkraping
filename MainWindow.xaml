@@ -339,6 +339,14 @@
                                     <TextBlock Text="Export Cookies"/>
                                 </StackPanel>
                             </Button>
+                            <Button x:Name="ClearCacheButton" Click="ClearCacheButton_Click"
+                                    Margin="0,0,10,0" Padding="10,5"
+                                    ToolTip="Clear saved session and browser profile to force a fresh Cloudflare check">
+                                <StackPanel Orientation="Horizontal">
+                                    <fa:FontAwesome Icon="Refresh" Margin="0,0,5,0"/>
+                                    <TextBlock Text="Clear Cache"/>
+                                </StackPanel>
+                            </Button>
                             <TextBlock Text="WebView2 login + fast HTTP search" 
                                       Foreground="{StaticResource SuccessBrush}" 
                                       VerticalAlignment="Center"

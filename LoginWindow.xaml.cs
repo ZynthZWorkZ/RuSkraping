@@ -1,3 +1,4 @@
+using Microsoft.Web.WebView2.Core;
 using System.Windows;
 using System.Windows.Input;
 using RuSkraping.Models;
@@ -9,6 +10,7 @@ public partial class LoginWindow : Window
 {
     private readonly RuTrackerLoginService _loginService = new();
     private bool _browserReady;
+    private bool _autoFixing404;
 
     public bool LoginSuccessful { get; private set; }
     public BrowserSession? Session { get; private set; }
@@ -30,6 +32,7 @@ public partial class LoginWindow : Window
         try
         {
             await _loginService.InitializeBrowserAsync(BrowserView);
+            BrowserView.CoreWebView2!.NavigationCompleted += BrowserView_NavigationCompleted;
             await _loginService.NavigateToLoginAsync(BrowserView);
             _browserReady = true;
             StatusText.Text = "Waiting for Cloudflare check and login...";
@@ -43,6 +46,42 @@ public partial class LoginWindow : Window
                 "Browser Error",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
+        }
+    }
+
+    private async void BrowserView_NavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
+    {
+        if (!_browserReady || _autoFixing404 || BrowserView.CoreWebView2 == null)
+            return;
+
+        try
+        {
+            if (e.HttpStatusCode == 404 || await _loginService.IsErrorPageAsync(BrowserView))
+            {
+                if (await _loginService.IsLoggedInAsync(BrowserView))
+                {
+                    _autoFixing404 = true;
+                    StatusText.Text = "Fixing redirect — loading forum home...";
+                    await RuTrackerBrowserService.NavigateToForumHomeAsync(BrowserView);
+                    return;
+                }
+
+                StatusText.Text = "Page not found. Try Clear Cache and log in again.";
+                return;
+            }
+
+            if (await _loginService.IsLoggedInAsync(BrowserView))
+                StatusText.Text = "Logged in! Click Save & Continue when ready.";
+            else if (await _loginService.HasCloudflareClearanceAsync(BrowserView))
+                StatusText.Text = "Cloudflare passed. Log in to RuTracker, then click Save & Continue.";
+        }
+        catch
+        {
+            // Non-fatal — user can still continue manually.
+        }
+        finally
+        {
+            _autoFixing404 = false;
         }
     }
 
@@ -84,6 +123,50 @@ public partial class LoginWindow : Window
         }
     }
 
+    private async void ClearCacheButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_browserReady)
+        {
+            MessageBox.Show("Browser is still loading. Please wait.", "Not Ready",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var confirm = MessageBox.Show(
+            "Clear browser cache and saved session?\n\n" +
+            "This reloads RuTracker fresh so Cloudflare can run again.",
+            "Clear Cache",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+
+        if (confirm != MessageBoxResult.Yes)
+            return;
+
+        ClearCacheButton.IsEnabled = false;
+        ContinueButton.IsEnabled = false;
+        AutoFillButton.IsEnabled = false;
+        StatusText.Text = "Clearing cache...";
+
+        try
+        {
+            await _loginService.ClearBrowserCacheAsync(BrowserView);
+            await _loginService.NavigateToLoginAsync(BrowserView);
+            StatusText.Text = "Cache cleared. Complete the Cloudflare check, then log in.";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Failed to clear cache: {ex.Message}", "Error",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            StatusText.Text = "Failed to clear cache.";
+        }
+        finally
+        {
+            ClearCacheButton.IsEnabled = true;
+            ContinueButton.IsEnabled = true;
+            AutoFillButton.IsEnabled = true;
+        }
+    }
+
     private async void ContinueButton_Click(object sender, RoutedEventArgs e)
     {
         if (!_browserReady)
@@ -100,6 +183,9 @@ public partial class LoginWindow : Window
 
         try
         {
+            StatusText.Text = "Verifying session...";
+            await _loginService.EnsureValidLandingPageAsync(BrowserView);
+
             var session = await _loginService.ExportSessionAsync(BrowserView);
             var loggedIn = await _loginService.IsLoggedInAsync(BrowserView);
             var hasCf = await _loginService.HasCloudflareClearanceAsync(BrowserView);
@@ -185,7 +271,18 @@ public partial class LoginWindow : Window
 
     private void CancelButton_Click(object sender, RoutedEventArgs e)
     {
+        if (BrowserView.CoreWebView2 != null)
+            BrowserView.CoreWebView2.NavigationCompleted -= BrowserView_NavigationCompleted;
+
         DialogResult = false;
         Close();
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        if (BrowserView.CoreWebView2 != null)
+            BrowserView.CoreWebView2.NavigationCompleted -= BrowserView_NavigationCompleted;
+
+        base.OnClosed(e);
     }
 }
