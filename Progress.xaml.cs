@@ -19,7 +19,7 @@ namespace RuSkraping
         public Progress()
         {
             InitializeComponent();
-            maxWidth = 360; // Width of the progress bar container (400 - 40 for margins)
+            maxWidth = 342;
             isCancelled = false;
             currentProgress = 0;
             isAnimating = false;

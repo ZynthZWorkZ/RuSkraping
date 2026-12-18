@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
@@ -14,9 +15,6 @@ using RuSkraping.Services;
 
 namespace RuSkraping;
 
-/// <summary>
-/// Interaction logic for MainWindow.xaml
-/// </summary>
 public partial class MainWindow : Window
 {
     private ObservableCollection<TorrentSearchResult> searchResults;
@@ -30,23 +28,118 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         searchResults = new ObservableCollection<TorrentSearchResult>();
-        ResultsListView.ItemsSource = searchResults;
+        searchResults.CollectionChanged += SearchResults_CollectionChanged;
+        ResultsListBox.ItemsSource = searchResults;
         pauseEvent = new ManualResetEvent(true);
-        
-        // Initialize search service with WebView2-exported session
+
         try
         {
             searchService = new RuTrackerSearchService();
-
             var session = CookieStorage.LoadSession();
             if (session != null)
                 searchService.ConfigureSession(session);
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"Failed to initialize search service: {ex.Message}", 
+            MessageBox.Show($"Failed to initialize search service: {ex.Message}",
                 "Initialization Error", MessageBoxButton.OK, MessageBoxImage.Error);
             Application.Current.Shutdown();
+        }
+
+        UpdateEmptyState();
+        UpdateResultCount();
+        UpdateSessionStatus();
+        UpdateThemeButtons();
+        SelectNav(NavSearchButton, "Search");
+    }
+
+    private void UpdateThemeButtons()
+    {
+        ThemeDarkButton.Tag = ThemeManager.Current == AppTheme.Dark ? "Selected" : null;
+        ThemeLightButton.Tag = ThemeManager.Current == AppTheme.Light ? "Selected" : null;
+    }
+
+    private void ThemeDarkButton_Click(object sender, RoutedEventArgs e)
+    {
+        ThemeManager.Apply(AppTheme.Dark);
+        UpdateThemeButtons();
+    }
+
+    private void ThemeLightButton_Click(object sender, RoutedEventArgs e)
+    {
+        ThemeManager.Apply(AppTheme.Light);
+        UpdateThemeButtons();
+    }
+
+    private void SearchTextBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && SearchButton.IsEnabled)
+            SearchButton_Click(sender, e);
+    }
+
+    private void SearchResults_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        UpdateEmptyState();
+        UpdateResultCount();
+    }
+
+    private void UpdateEmptyState()
+    {
+        EmptyStatePanel.Visibility = searchResults.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdateResultCount()
+    {
+        ResultCountText.Text = searchResults.Count == 0
+            ? string.Empty
+            : $"{searchResults.Count} result{(searchResults.Count == 1 ? "" : "s")}";
+    }
+
+    private void UpdateSessionStatus()
+    {
+        var session = CookieStorage.LoadSession();
+        if (session == null || session.Cookies.Count == 0)
+        {
+            SessionStatusText.Text = "Not signed in. Use Sign In to connect to RuTracker.";
+            return;
+        }
+
+        var hasCf = session.Cookies.Any(c => c.Name == "cf_clearance");
+        var hasLogin = session.Cookies.Any(c => c.Name is "bb_session" or "bb_data");
+        SessionStatusText.Text =
+            $"Session active · {session.Cookies.Count} cookies\n" +
+            $"Cloudflare: {(hasCf ? "Verified" : "Missing")} · RuTracker: {(hasLogin ? "Signed in" : "Not signed in")}";
+    }
+
+    private void SelectNav(Button selected, string sectionTitle)
+    {
+        foreach (var btn in new[] { NavSearchButton, NavDownloadsButton, NavAccountButton, NavSettingsButton })
+            btn.Tag = btn == selected ? "Selected" : null;
+
+        TitleBarSectionText.Text = sectionTitle;
+        SearchPanel.Visibility = selected == NavSearchButton ? Visibility.Visible : Visibility.Collapsed;
+        AccountPanel.Visibility = selected == NavAccountButton ? Visibility.Visible : Visibility.Collapsed;
+        SettingsPanel.Visibility = selected == NavSettingsButton ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void NavSearchButton_Click(object sender, RoutedEventArgs e) => SelectNav(NavSearchButton, "Search");
+
+    private void NavAccountButton_Click(object sender, RoutedEventArgs e)
+    {
+        UpdateSessionStatus();
+        SelectNav(NavAccountButton, "Account");
+    }
+
+    private void NavSettingsButton_Click(object sender, RoutedEventArgs e) => SelectNav(NavSettingsButton, "Settings");
+
+    private void NavDownloadsButton_Click(object sender, RoutedEventArgs e) => OpenDownloadManagerButton_Click(sender, e);
+
+    private void ResultsListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (ResultsListBox.SelectedItem is TorrentSearchResult result && !string.IsNullOrEmpty(result.MagnetUrl))
+        {
+            currentMagnetLink = result.MagnetUrl;
+            OpenMagnetButton.IsEnabled = true;
         }
     }
 
@@ -118,14 +211,14 @@ public partial class MainWindow : Window
         {
             isPaused = true;
             pauseEvent.Reset();
-            PauseButton.Content = "Resume";
+            PauseButtonLabel.Text = "Resume";
             StatusText.Text = "Search paused...";
         }
         else
         {
             isPaused = false;
             pauseEvent.Set();
-            PauseButton.Content = "Pause";
+            PauseButtonLabel.Text = "Pause";
             StatusText.Text = "Resuming search...";
         }
     }
@@ -287,12 +380,10 @@ public partial class MainWindow : Window
         searchService?.Dispose();
     }
 
-    private void Grid_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (e.LeftButton == MouseButtonState.Pressed)
-        {
             DragMove();
-        }
     }
 
     private void MinimizeButton_Click(object sender, RoutedEventArgs e)
@@ -316,13 +407,13 @@ public partial class MainWindow : Window
     private async void GetMagnetButton_Click(object sender, RoutedEventArgs e)
     {
         // Access UI elements on UI thread
-        if (ResultsListView.SelectedItem == null)
+        if (ResultsListBox.SelectedItem == null)
         {
             MessageBox.Show("Please select a result first.", "Error", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
-        var selectedResult = (TorrentSearchResult)ResultsListView.SelectedItem;
+        var selectedResult = (TorrentSearchResult)ResultsListBox.SelectedItem;
         
         // Check if magnet URL is already cached
         if (!string.IsNullOrEmpty(selectedResult.MagnetUrl))
@@ -434,6 +525,7 @@ public partial class MainWindow : Window
     {
         if (await PromptReLoginAsync())
         {
+            UpdateSessionStatus();
             StatusText.Text = "Login successful! Session saved.";
             MessageBox.Show("Login successful! Your browser session has been saved.",
                 "Login Success", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -491,9 +583,10 @@ public partial class MainWindow : Window
             var loginService = new RuTrackerLoginService();
             await loginService.ResetBrowserProfileAsync();
 
+            UpdateSessionStatus();
             StatusText.Text = "Cache cleared. Please log in again.";
             MessageBox.Show(
-                "Cache and session cleared.\n\nClick Login to open the browser and pass Cloudflare again.",
+                "Cache and session cleared.\n\nGo to Account and sign in to pass Cloudflare again.",
                 "Cache Cleared",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);

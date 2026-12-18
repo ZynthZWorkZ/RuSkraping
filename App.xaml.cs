@@ -15,6 +15,9 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        // Apply saved theme (defaults to Dark) before any window is created
+        ThemeManager.Initialize();
+
         // Log application start
         ErrorLogger.LogMessage("═══════════════════════════════════════════════════════", "INFO");
         ErrorLogger.LogMessage("Application Starting", "INFO");
