@@ -50,6 +50,7 @@ public partial class MainWindow : Window
         UpdateResultCount();
         UpdateSessionStatus();
         UpdateThemeButtons();
+        DownloadsPanel.ShowRequested += (_, _) => SelectNav(NavDownloadsButton, "Downloads");
         SelectNav(NavSearchButton, "Search");
     }
 
@@ -118,6 +119,7 @@ public partial class MainWindow : Window
 
         TitleBarSectionText.Text = sectionTitle;
         SearchPanel.Visibility = selected == NavSearchButton ? Visibility.Visible : Visibility.Collapsed;
+        DownloadsPanel.Visibility = selected == NavDownloadsButton ? Visibility.Visible : Visibility.Collapsed;
         AccountPanel.Visibility = selected == NavAccountButton ? Visibility.Visible : Visibility.Collapsed;
         SettingsPanel.Visibility = selected == NavSettingsButton ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -132,7 +134,7 @@ public partial class MainWindow : Window
 
     private void NavSettingsButton_Click(object sender, RoutedEventArgs e) => SelectNav(NavSettingsButton, "Settings");
 
-    private void NavDownloadsButton_Click(object sender, RoutedEventArgs e) => OpenDownloadManagerButton_Click(sender, e);
+    private void NavDownloadsButton_Click(object sender, RoutedEventArgs e) => SelectNav(NavDownloadsButton, "Downloads");
 
     private void ResultsListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -375,8 +377,7 @@ public partial class MainWindow : Window
         base.OnClosing(e);
         searchCancellation?.Cancel();
         pauseEvent?.Dispose();
-        
-        // Dispose of search service
+        DownloadsPanel.Shutdown();
         searchService?.Dispose();
     }
 
@@ -641,6 +642,43 @@ public partial class MainWindow : Window
     }
 
     // Old ExtractTitles method removed - now using HTTP-based RuTrackerSearchService
+
+    private async void StartInManagerButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button button || button.DataContext is not TorrentSearchResult selectedResult)
+            return;
+
+        if (string.IsNullOrEmpty(selectedResult.DownloadUrl))
+        {
+            MessageBox.Show("No download URL available for this torrent.",
+                "Download Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        button.IsEnabled = false;
+        string shortTitle = selectedResult.Title.Length > 50
+            ? selectedResult.Title.Substring(0, 50)
+            : selectedResult.Title;
+        StatusText.Text = $"Starting download: {shortTitle}...";
+
+        try
+        {
+            byte[] torrentData = await searchService!.DownloadTorrentAsync(selectedResult.DownloadUrl);
+            await DownloadsPanel.DownloadFromBytesAsync(torrentData, selectedResult.Title);
+            StatusText.Text = $"Downloading: {shortTitle}";
+        }
+        catch (Exception ex)
+        {
+            ErrorLogger.LogException(ex, "StartInManagerButton_Click");
+            StatusText.Text = $"Download failed: {ex.Message}";
+            MessageBox.Show($"Failed to start download:\n{ex.Message}",
+                "Download Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            button.IsEnabled = true;
+        }
+    }
 
     private async void DownloadButton_Click(object sender, RoutedEventArgs e)
     {
@@ -1010,56 +1048,6 @@ Magnet: {(string.IsNullOrEmpty(selectedResult.MagnetUrl) ? "Not available" : sel
         while (File.Exists(filePath));
 
         return filePath;
-    }
-
-    private void OpenDownloadManagerButton_Click(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            ErrorLogger.LogMessage("Opening Download Manager...", "INFO");
-            
-            // Check if Download Manager is already open
-            var existingManager = Application.Current.Windows.OfType<DownloadManager>().FirstOrDefault();
-            
-            if (existingManager != null)
-            {
-                ErrorLogger.LogMessage("Download Manager already open, activating...", "INFO");
-                // Activate existing window
-                existingManager.Activate();
-                existingManager.WindowState = WindowState.Normal;
-            }
-            else
-            {
-                ErrorLogger.LogMessage("Creating new Download Manager instance...", "INFO");
-                // Create new Download Manager window
-                var downloadManager = new DownloadManager();
-                
-                ErrorLogger.LogMessage("Showing Download Manager window...", "INFO");
-                downloadManager.Show();
-                
-                ErrorLogger.LogMessage("Download Manager opened successfully", "INFO");
-            }
-            
-            StatusText.Text = "Opened RUSKTorrent Manager";
-        }
-        catch (Exception ex)
-        {
-            ErrorLogger.LogException(ex, "Opening Download Manager");
-            var result = MessageBox.Show(
-                $"Failed to open Download Manager:\n\n{ex.Message}\n\n" +
-                $"Full error details logged to:\n{ErrorLogger.GetLogFilePath()}\n\n" +
-                $"Would you like to open the log file?",
-                "Error Opening Download Manager",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Error);
-            
-            if (result == MessageBoxResult.Yes)
-            {
-                ErrorLogger.OpenLogFile();
-            }
-            
-            StatusText.Text = "Failed to open Download Manager - check error log";
-        }
     }
 }
 

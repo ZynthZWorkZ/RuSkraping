@@ -1,7 +1,9 @@
 using System;
 using System.Collections.ObjectModel;
+using System.IO;
 using System.Linq;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using RuSkraping.RUSKTorrent;
 using RuSkraping.Models;
@@ -11,8 +13,12 @@ namespace RuSkraping;
 /// <summary>
 /// Interaction logic for DownloadManager.xaml
 /// </summary>
-public partial class DownloadManager : Window
+public partial class DownloadManager : UserControl
 {
+    /// <summary>
+    /// Raised when a download starts and the Downloads tab should be shown.
+    /// </summary>
+    public event EventHandler? ShowRequested;
     private ObservableCollection<TorrentDownload> _torrents;
     private TorrentEngine _torrentEngine;
 
@@ -58,12 +64,59 @@ public partial class DownloadManager : Window
         }
     }
 
+    /// <summary>
+    /// Parse a .torrent, add it to this manager, and start it.
+    /// Files are saved under the user's Downloads folder.
+    /// </summary>
+    public async Task DownloadFromBytesAsync(byte[] torrentData, string sourceName)
+    {
+        var metadata = TorrentMetadata.Parse(torrentData);
+        string infoHash = metadata.GetInfoHashString();
+
+        var existing = _torrents.FirstOrDefault(t =>
+            string.Equals(t.InfoHash, infoHash, StringComparison.OrdinalIgnoreCase));
+        if (existing != null)
+        {
+            if (existing.State is TorrentState.Stopped or TorrentState.Paused or TorrentState.Error)
+                await _torrentEngine.StartTorrentAsync(existing);
+
+            RequestShow();
+            StatusText.Text = $"Already in manager: {existing.Name}";
+            return;
+        }
+
+        string downloads = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        Directory.CreateDirectory(downloads);
+
+        string savePath = Path.Combine(downloads, SanitizeFolderName(metadata.Name));
+        var torrent = await _torrentEngine.AddTorrentFromMetadataAsync(metadata, savePath);
+        await _torrentEngine.StartTorrentAsync(torrent);
+
+        RequestShow();
+        StatusText.Text = $"Downloading: {torrent.Name}";
+        ErrorLogger.LogMessage($"[DownloadManager] Started from search ({sourceName}): {torrent.Name} -> {savePath}", "INFO");
+    }
+
+    /// <summary>
+    /// Stop the torrent engine. Called when the main window closes.
+    /// </summary>
+    public void Shutdown()
+    {
+        _torrentEngine?.Dispose();
+    }
+
+    private void RequestShow() => ShowRequested?.Invoke(this, EventArgs.Empty);
+
+    private Window? HostWindow => Window.GetWindow(this) ?? Application.Current?.MainWindow;
+
     private void OnTorrentAdded(object? sender, TorrentDownload torrent)
     {
         Dispatcher.Invoke(() =>
         {
             _torrents.Add(torrent);
             StatusText.Text = $"Added: {torrent.Name}";
+            UpdateEmptyState();
         });
     }
 
@@ -73,6 +126,8 @@ public partial class DownloadManager : Window
         {
             _torrents.Remove(torrent);
             StatusText.Text = $"Removed: {torrent.Name}";
+            UpdateEmptyState();
+            UpdateQueueStatus();
         });
     }
 
@@ -105,33 +160,17 @@ public partial class DownloadManager : Window
         if (queued > 0) parts.Add($"{queued} queued");
         if (seeding > 0) parts.Add($"{seeding} seeding");
 
-        QueueStatusText.Text = parts.Count > 0 ? string.Join(" | ", parts) : "";
+        QueueStatusText.Text = parts.Count > 0 ? string.Join(" · ", parts) : "Idle";
+
+        long down = _torrents.Sum(t => (long)t.DownloadSpeed);
+        long up = _torrents.Sum(t => (long)t.UploadSpeed);
+        TotalDownloadSpeedRun.Text = $"{FormatBytes(down)}/s";
+        TotalUploadSpeed.Text = $"↑ {FormatBytes(up)}/s";
     }
 
-    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    private void UpdateEmptyState()
     {
-        base.OnClosing(e);
-        
-        // Dispose engine
-        _torrentEngine?.Dispose();
-    }
-
-    private void Grid_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
-    {
-        if (e.LeftButton == MouseButtonState.Pressed)
-        {
-            DragMove();
-        }
-    }
-
-    private void MinimizeButton_Click(object sender, RoutedEventArgs e)
-    {
-        WindowState = WindowState.Minimized;
-    }
-
-    private void CloseButton_Click(object sender, RoutedEventArgs e)
-    {
-        Close();
+        DownloadsEmptyState.Visibility = _torrents.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async void AddTorrentButton_Click(object sender, RoutedEventArgs e)
@@ -171,7 +210,7 @@ public partial class DownloadManager : Window
 
                 // Step 3: Show preview window
                 var preview = new TorrentPreviewWindow(metadata, defaultSavePath);
-                preview.Owner = this;
+                preview.Owner = HostWindow;
 
                 StatusText.Text = "Review torrent details...";
 
@@ -209,7 +248,7 @@ public partial class DownloadManager : Window
     private async void AddMagnetButton_Click(object sender, RoutedEventArgs e)
     {
         var inputDialog = new MagnetInputDialog();
-        inputDialog.Owner = this;
+        inputDialog.Owner = HostWindow;
         
         if (inputDialog.ShowDialog() == true)
         {
@@ -506,7 +545,7 @@ public partial class DownloadManager : Window
     private void ShowTorrentDetails(TorrentDownload torrent)
     {
         var detailsWindow = new TorrentDetailsWindow(torrent);
-        detailsWindow.Owner = this;
+        detailsWindow.Owner = HostWindow;
         detailsWindow.ShowDialog();
     }
 
@@ -570,7 +609,7 @@ public partial class DownloadManager : Window
 
             // Show preview
             var preview = new TorrentPreviewWindow(metadata, defaultSavePath);
-            preview.Owner = this;
+            preview.Owner = HostWindow;
             StatusText.Text = "Review torrent details...";
 
             if (preview.ShowDialog() == true && preview.Confirmed)
