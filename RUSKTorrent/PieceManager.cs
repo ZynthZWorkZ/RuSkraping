@@ -52,22 +52,11 @@ public class PieceManager
     /// The piece is locked so no other peer worker will try to download it.
     /// Returns null if no suitable piece is available.
     /// </summary>
-    public Piece? ReservePiece(BitField peerBitfield)
+    public Piece? ReservePiece(BitField peerBitfield, IReadOnlyList<BitField>? swarm = null)
     {
         lock (_lock)
         {
-            for (int i = 0; i < Pieces.Count; i++)
-            {
-                if (peerBitfield.HasPiece(i) 
-                    && !_havePieces.HasPiece(i) 
-                    && !_reservedPieces.Contains(i)
-                    && !Pieces[i].IsVerified)
-                {
-                    _reservedPieces.Add(i);
-                    return Pieces[i];
-                }
-            }
-            return null;
+            return PickRarest(peerBitfield, swarm, unreservedOnly: true, reserve: true);
         }
     }
 
@@ -256,35 +245,60 @@ public class PieceManager
     /// In endgame mode, reserve a piece even if it's already reserved by another worker.
     /// Returns null only if the peer has no incomplete pieces at all.
     /// </summary>
-    public Piece? ReservePieceEndgame(BitField peerBitfield)
+    public Piece? ReservePieceEndgame(BitField peerBitfield, IReadOnlyList<BitField>? swarm = null)
     {
         lock (_lock)
         {
-            // Prefer unreserved pieces first
-            for (int i = 0; i < Pieces.Count; i++)
+            var unreserved = PickRarest(peerBitfield, swarm, unreservedOnly: true, reserve: true);
+            if (unreserved != null)
+                return unreserved;
+            return PickRarest(peerBitfield, swarm, unreservedOnly: false, reserve: false);
+        }
+    }
+
+    /// <summary>
+    /// Picks the rarest piece this peer can offer. A half-downloaded piece wins over a fresh one
+    /// so it can be finished and shared. Ties fall to the lower piece index.
+    /// </summary>
+    private Piece? PickRarest(BitField peerBitfield, IReadOnlyList<BitField>? swarm, bool unreservedOnly, bool reserve)
+    {
+        int bestIndex = -1;
+        int bestScore = int.MaxValue;
+        for (int i = 0; i < Pieces.Count; i++)
+        {
+            if (!peerBitfield.HasPiece(i) || _havePieces.HasPiece(i) || Pieces[i].IsVerified)
+                continue;
+            if (unreservedOnly && _reservedPieces.Contains(i))
+                continue;
+
+            int rarity = 0;
+            if (swarm != null)
             {
-                if (peerBitfield.HasPiece(i)
-                    && !_havePieces.HasPiece(i)
-                    && !_reservedPieces.Contains(i)
-                    && !Pieces[i].IsVerified)
+                foreach (var bits in swarm)
                 {
-                    _reservedPieces.Add(i);
-                    return Pieces[i];
+                    if (bits.HasPiece(i))
+                        rarity++;
                 }
+            }
+            else
+            {
+                rarity = i;
             }
 
-            // Endgame: allow double-reservation of already-reserved pieces
-            for (int i = 0; i < Pieces.Count; i++)
+            bool partial = Pieces[i].Blocks.Any(b => b.IsReceived);
+            int score = partial ? rarity - 10_000 : rarity;
+            if (score < bestScore)
             {
-                if (peerBitfield.HasPiece(i)
-                    && !_havePieces.HasPiece(i)
-                    && !Pieces[i].IsVerified)
-                {
-                    return Pieces[i];
-                }
+                bestScore = score;
+                bestIndex = i;
             }
-            return null;
         }
+
+        if (bestIndex < 0)
+            return null;
+        if (reserve)
+            _reservedPieces.Add(bestIndex);
+        return Pieces[bestIndex];
     }
 }
 

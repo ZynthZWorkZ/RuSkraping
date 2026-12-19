@@ -1,8 +1,8 @@
 using System;
-using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using RuSkraping.RUSKTorrent.Messages;
@@ -37,6 +37,12 @@ public class PeerListener : IDisposable
     /// Args: (TcpClient client, byte[] infoHash, string remotePeerId)
     /// </summary>
     public event Action<TcpClient, byte[], string>? IncomingPeerHandshaked;
+
+    /// <summary>Info-hashes of torrents we are running, used to match an encrypted incoming handshake.</summary>
+    public Func<IReadOnlyList<byte[]>>? GetInfoHashes { get; set; }
+
+    /// <summary>Incoming peer that already completed MSE. The stream is the decrypted connection.</summary>
+    public event Action<Stream, TcpClient, byte[], string>? IncomingEncryptedPeer;
 
     /// <summary>
     /// Starts listening for incoming peer connections.
@@ -140,15 +146,63 @@ public class PeerListener : IDisposable
 
         var stream = client.GetStream();
 
-        // Read the 68-byte handshake with timeout
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TimeSpan.FromSeconds(10));
 
+        byte[] first = new byte[1];
+        if (await stream.ReadAsync(first, cts.Token) != 1)
+        {
+            client.Close();
+            return;
+        }
+
+        if (first[0] != 19)
+        {
+            var hashes = GetInfoHashes?.Invoke() ?? Array.Empty<byte[]>();
+            var accepted = await MseHandshake.AcceptAsync(stream, first[0], hashes, cts.Token);
+            if (accepted == null)
+            {
+                ErrorLogger.LogMessage($"[PeerListener] Encrypted handshake from {remoteEp} did not match a torrent", "WARN");
+                client.Close();
+                return;
+            }
+
+            byte[] theirHandshake = accepted.Value.InitialPayload;
+            if (theirHandshake.Length < 68)
+            {
+                var rest = new byte[68];
+                int got = 0;
+                while (got < 68)
+                {
+                    int n = await accepted.Value.Stream.ReadAsync(rest.AsMemory(got, 68 - got), cts.Token);
+                    if (n == 0)
+                    {
+                        client.Close();
+                        return;
+                    }
+                    got += n;
+                }
+                theirHandshake = rest;
+            }
+
+            var encryptedHandshake = HandshakeMessage.Decode(theirHandshake);
+            if (encryptedHandshake == null)
+            {
+                client.Close();
+                return;
+            }
+
+            ErrorLogger.LogMessage($"[PeerListener] Encrypted peer {remoteEp}", "INFO");
+            IncomingEncryptedPeer?.Invoke(accepted.Value.Stream, client, encryptedHandshake.InfoHash, encryptedHandshake.PeerId);
+            return;
+        }
+
         byte[] handshakeData = new byte[68];
-        int bytesRead = 0;
+        handshakeData[0] = 19;
+        int bytesRead = 1;
         while (bytesRead < 68)
         {
-            int read = await stream.ReadAsync(handshakeData, bytesRead, 68 - bytesRead, cts.Token);
+            int read = await stream.ReadAsync(handshakeData.AsMemory(bytesRead, 68 - bytesRead), cts.Token);
             if (read == 0)
             {
                 ErrorLogger.LogMessage($"[PeerListener] Peer {remoteEp} disconnected during handshake", "WARN");

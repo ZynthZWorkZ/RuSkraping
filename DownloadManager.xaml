@@ -80,7 +80,7 @@
             <Button x:Name="StartButton" Click="StartButton_Click" Margin="0,0,6,6" Padding="10,4" MinHeight="28" IsEnabled="False">
                 <StackPanel Orientation="Horizontal">
                     <fa:FontAwesome Icon="Play" FontSize="11" Margin="0,0,6,0" Foreground="{DynamicResource SuccessBrush}" VerticalAlignment="Center"/>
-                    <TextBlock Text="Start" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="StartButtonLabel" Text="Start" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
             <Button x:Name="StartAllButton" Click="StartAllButton_Click" Margin="0,0,6,6" Padding="10,4" MinHeight="28">
@@ -138,6 +138,7 @@
                                     <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
 
                                 <fa:FontAwesome Grid.Column="0" FontSize="16" Margin="0,0,10,0" VerticalAlignment="Center">
@@ -180,16 +181,90 @@
                                            VerticalAlignment="Center"/>
 
                                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                    <Border Style="{StaticResource StatPill}" Background="{DynamicResource AccentSoftBrush}">
-                                        <TextBlock Text="{Binding StateText}" FontSize="{StaticResource FontSizeCaption}" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource AccentBrush}"/>
+                                    <Border CornerRadius="3" Padding="5,1" Margin="0,0,5,0">
+                                        <Border.Style>
+                                            <Style TargetType="Border" BasedOn="{StaticResource StatPill}">
+                                                <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding State}" Value="Checking">
+                                                        <Setter Property="Background" Value="#33FFBD2E"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                        <TextBlock Text="{Binding StateText}" FontSize="{StaticResource FontSizeCaption}" FontWeight="SemiBold">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding State}" Value="Checking">
+                                                            <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
                                     </Border>
                                     <TextBlock Text="{Binding ProgressFormatted}" FontSize="13" FontWeight="SemiBold"
                                                Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                                 </StackPanel>
+                                <Button Grid.Column="3" Click="RowActionButton_Click" Margin="10,0,0,0"
+                                        Padding="10,4" MinHeight="26" VerticalAlignment="Center">
+                                    <Button.Style>
+                                        <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+                                            <Setter Property="Content" Value="Start"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding State}" Value="Downloading">
+                                                    <Setter Property="Content" Value="Pause"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding State}" Value="Checking">
+                                                    <Setter Property="Content" Value="Checking"/>
+                                                    <Setter Property="IsEnabled" Value="False"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding State}" Value="QueuedForDownload">
+                                                    <Setter Property="Content" Value="Queued"/>
+                                                    <Setter Property="IsEnabled" Value="False"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding State}" Value="Paused">
+                                                    <Setter Property="Content" Value="Resume"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding State}" Value="Error">
+                                                    <Setter Property="Content" Value="Retry"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding State}" Value="Seeding">
+                                                    <Setter Property="Content" Value="Done"/>
+                                                    <Setter Property="IsEnabled" Value="False"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Button.Style>
+                                </Button>
                             </Grid>
 
+                            <TextBlock Grid.Row="1" Margin="26,0,0,6" FontSize="{StaticResource FontSizeCaption}" FontWeight="SemiBold"
+                                       Foreground="{StaticResource WarningBrush}" Text="{Binding ActivityText}" TextTrimming="CharacterEllipsis">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding ActivityText}" Value="">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
                             <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="26,0,0,6">
+                                <StackPanel.Style>
+                                    <Style TargetType="StackPanel">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding ActivityText}" Value="">
+                                                <Setter Property="Visibility" Value="Visible"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </StackPanel.Style>
                                 <TextBlock Text="{Binding DownloadedFormatted}" FontSize="{StaticResource FontSizeCaption}" FontWeight="SemiBold"
                                            Foreground="{DynamicResource TextPrimaryBrush}"/>
                                 <TextBlock Text=" / " FontSize="{StaticResource FontSizeCaption}" Foreground="{DynamicResource TextSecondaryBrush}"/>
@@ -201,6 +276,16 @@
                                          Value="{Binding Progress}" Maximum="100" Margin="26,0,0,8"/>
 
                             <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="26,0,0,0">
+                                <StackPanel.Style>
+                                    <Style TargetType="StackPanel">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding ActivityText}" Value="">
+                                                <Setter Property="Visibility" Value="Visible"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </StackPanel.Style>
                                 <Border Style="{StaticResource StatPill}" Background="{DynamicResource SuccessSoftBrush}">
                                     <TextBlock FontSize="{StaticResource FontSizeCaption}" FontWeight="SemiBold" Foreground="{DynamicResource SuccessBrush}">
                                         <Run Text="↓ "/><Run Text="{Binding DownloadSpeedFormatted, Mode=OneWay}"/>

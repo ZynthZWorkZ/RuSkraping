@@ -1,6 +1,7 @@
 using System;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Windows;
 using RuSkraping.RUSKTorrent;
 
 namespace RuSkraping.Models;
@@ -27,6 +28,7 @@ public class TorrentDownload : INotifyPropertyChanged
     private TimeSpan _eta = TimeSpan.Zero;
     private double _ratio;
     private int _queuePosition;
+    private string _activityText = string.Empty;
 
     public string Name
     {
@@ -137,6 +139,12 @@ public class TorrentDownload : INotifyPropertyChanged
         set { _ratio = value; OnPropertyChanged(nameof(Ratio)); OnPropertyChanged(nameof(RatioFormatted)); }
     }
 
+    public string ActivityText
+    {
+        get => _activityText;
+        set { _activityText = value; OnPropertyChanged(nameof(ActivityText)); }
+    }
+
     public int QueuePosition
     {
         get => _queuePosition;
@@ -149,9 +157,18 @@ public class TorrentDownload : INotifyPropertyChanged
     public string DownloadedFormatted => FormatBytes(Downloaded);
     public string UploadedFormatted => FormatBytes(Uploaded);
     public string ProgressFormatted => $"{Progress:F2}%";
-    public string StateText => State == TorrentState.QueuedForDownload && QueuePosition > 0
-        ? $"Queued #{QueuePosition}"
-        : State.ToString();
+    public string StateText => State switch
+    {
+        TorrentState.QueuedForDownload when QueuePosition > 0 => $"Queued #{QueuePosition}",
+        TorrentState.QueuedForDownload => "Queued",
+        TorrentState.Downloading => "Downloading",
+        TorrentState.Paused => "Paused",
+        TorrentState.Seeding => "Complete",
+        TorrentState.Error => "Failed",
+        TorrentState.Checking => "Checking",
+        TorrentState.Stopped => "Stopped",
+        _ => State.ToString()
+    };
     public string DownloadSpeedFormatted => $"{FormatBytes(DownloadSpeed)}/s";
     public string UploadSpeedFormatted => $"{FormatBytes(UploadSpeed)}/s";
     public string PeersText => $"{PeersConnected}/{PeersTotal}";
@@ -197,7 +214,18 @@ public class TorrentDownload : INotifyPropertyChanged
     public event PropertyChangedEventHandler? PropertyChanged;
     protected void OnPropertyChanged(string propertyName)
     {
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+        var handler = PropertyChanged;
+        if (handler == null)
+            return;
+
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.CheckAccess())
+        {
+            dispatcher.BeginInvoke(() => handler(this, new PropertyChangedEventArgs(propertyName)));
+            return;
+        }
+
+        handler(this, new PropertyChangedEventArgs(propertyName));
     }
 }
 

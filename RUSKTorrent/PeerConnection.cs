@@ -23,9 +23,18 @@ public class PeerConnection : IDisposable
     public bool PeerChoking { get; set; } = true;
     public bool PeerInterested { get; set; } = false;
     public BitField? PeerBitfield { get; private set; }
+    public long BytesDownloaded;
+    public long BytesUploaded;
+    public byte RemotePexId { get; private set; }
+    public bool Transferred => BytesDownloaded > 0 || BytesUploaded > 0;
+
+    /// <summary>Shared µTP socket. Set by the engine when it starts.</summary>
+    public static UtpService? Transports { get; set; }
+
+    public event Action<List<PeerInfo>>? PexPeers;
 
     private TcpClient? _client;
-    private NetworkStream? _stream;
+    private Stream? _stream;
     private readonly byte[] _infoHash;
     private readonly string _peerId;
     private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
@@ -96,52 +105,63 @@ public class PeerConnection : IDisposable
     }
 
     /// <summary>
-    /// Connects to the peer and performs handshake (outgoing connection).
+    /// Adopts an already-handshaked incoming stream (plain TCP or MSE) and sends our handshake.
     /// </summary>
-    public async Task<bool> ConnectAsync(int timeoutMs = 10000)
+    public static async Task<PeerConnection?> AdoptIncomingAsync(
+        Stream stream, TcpClient? client, string ip, int port, byte[] infoHash, string ourPeerId)
+    {
+        var peer = new PeerConnection(ip, port, infoHash, ourPeerId);
+        try
+        {
+            peer._stream = stream;
+            peer._client = client;
+            peer._cts = new CancellationTokenSource();
+            peer.IsConnected = true;
+            await peer.WriteHandshakeAsync(stream, peer._cts.Token);
+            _ = peer.ReceiveMessagesLoopAsync();
+            return peer;
+        }
+        catch (Exception ex)
+        {
+            ErrorLogger.LogMessage($"[PeerConnection] Failed to adopt incoming {ip}:{port}: {ex.Message}", "WARN");
+            peer.Disconnect();
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Connects with plain TCP first, the same handshake that used to start downloads.
+    /// Encrypted TCP and µTP are tried only when that plain connection fails.
+    /// </summary>
+    public async Task<bool> ConnectAsync(int timeoutMs = 8000)
     {
         try
         {
-            _client = new TcpClient();
             _cts = new CancellationTokenSource();
 
-            // Connect with timeout
-            var connectTask = _client.ConnectAsync(PeerIp, PeerPort);
-            var timeoutTask = Task.Delay(timeoutMs);
-            
-            if (await Task.WhenAny(connectTask, timeoutTask) == timeoutTask)
+            Stream? stream;
+            using (var plainLimit = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token))
             {
-                // Timeout — close the client and observe the abandoned connect task
-                // so its exception doesn't become an UnobservedTaskException
-                try { _client.Close(); } catch { }
-                ObserveAndForget(connectTask);
-                return false;
+                plainLimit.CancelAfter(timeoutMs);
+                stream = await OpenTcpAsync(encrypted: false, plainLimit.Token);
             }
 
-            // Await the connect task to ensure it succeeded (might have thrown exception)
-            await connectTask;
-
-            // Verify the client is actually connected
-            if (!_client.Connected)
+            if (stream == null && !_cts.IsCancellationRequested)
             {
-                try { _client.Close(); } catch { }
-                return false;
+                using var fallbackLimit = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                fallbackLimit.CancelAfter(timeoutMs);
+                stream = await OpenEncryptedTransportsAsync(fallbackLimit.Token);
             }
 
-            _stream = _client.GetStream();
-            IsConnected = true;
-
-            // Perform handshake
-            bool handshakeSuccess = await PerformHandshakeAsync();
-            if (!handshakeSuccess)
+            if (stream == null)
             {
                 Disconnect();
                 return false;
             }
 
-            // Start receiving messages — fully observed, exceptions never escape
+            _stream = stream;
+            IsConnected = true;
             _ = ReceiveMessagesLoopAsync();
-
             return true;
         }
         catch (Exception)
@@ -151,44 +171,228 @@ public class PeerConnection : IDisposable
         }
     }
 
-    private async Task<bool> PerformHandshakeAsync()
+    private async Task<Stream?> OpenEncryptedTransportsAsync(CancellationToken ct)
     {
+        using var tcpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var utpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var tcp = OpenTcpAsync(encrypted: true, tcpCts.Token);
+        var utp = OpenUtpAsync(encrypted: true, utpCts.Token);
+        var first = await Task.WhenAny(tcp, utp);
+        var winner = await first;
+        var other = first == tcp ? utp : tcp;
+        if (winner != null)
+        {
+            (first == tcp ? utpCts : tcpCts).Cancel();
+            _ = other.ContinueWith(t =>
+            {
+                if (t.Status == TaskStatus.RanToCompletion && t.Result != null)
+                {
+                    try { t.Result.Dispose(); } catch { }
+                }
+                else
+                {
+                    _ = t.Exception;
+                }
+            }, TaskScheduler.Default);
+            return winner;
+        }
+
+        return await other;
+    }
+
+    private async Task<Stream?> OpenTcpAsync(bool encrypted, CancellationToken ct)
+    {
+        var client = new TcpClient();
         try
         {
-            // Send handshake
-            var handshake = new HandshakeMessage
+            await client.ConnectAsync(PeerIp, PeerPort, ct);
+            var raw = client.GetStream();
+            Stream stream = raw;
+            if (encrypted)
             {
-                InfoHash = _infoHash,
-                PeerId = _peerId
-            };
-
-            byte[] handshakeData = handshake.Encode();
-            await _stream!.WriteAsync(handshakeData, 0, handshakeData.Length);
-
-            // Receive handshake response
-            byte[] responseData = new byte[68];
-            int bytesRead = 0;
-            while (bytesRead < 68)
+                stream = await MseHandshake.WrapOutgoingAsync(raw, _infoHash, BuildHandshake(), ct);
+                if (!await ReadPeerHandshakeAsync(stream, ct))
+                    throw new InvalidDataException("Encrypted handshake rejected");
+                ErrorLogger.LogMessage($"[PeerConnection] MSE connected {PeerIp}:{PeerPort}", "INFO");
+            }
+            else if (!await WriteAndReadHandshakeAsync(stream, ct))
             {
-                int read = await _stream.ReadAsync(responseData, bytesRead, 68 - bytesRead);
-                if (read == 0)
-                    return false;
-                bytesRead += read;
+                throw new InvalidDataException("Plain handshake rejected");
             }
 
-            var responseHandshake = HandshakeMessage.Decode(responseData);
-            if (responseHandshake == null)
-                return false;
-
-            // Verify info hash
-            if (!responseHandshake.InfoHash.AsSpan().SequenceEqual(_infoHash))
-                return false;
-
-            return true;
+            _client = client;
+            return stream;
         }
         catch
         {
-            return false;
+            try { client.Close(); } catch { }
+            return null;
+        }
+    }
+
+    private async Task<Stream?> OpenUtpAsync(bool encrypted, CancellationToken ct)
+    {
+        var service = Transports;
+        if (service == null)
+            return null;
+        if (!IPAddress.TryParse(PeerIp, out var address))
+            return null;
+
+        var conn = await service.ConnectAsync(address, PeerPort, ct);
+        if (conn == null)
+            return null;
+        try
+        {
+            Stream stream = conn;
+            if (encrypted)
+            {
+                stream = await MseHandshake.WrapOutgoingAsync(conn, _infoHash, BuildHandshake(), ct);
+                if (!await ReadPeerHandshakeAsync(stream, ct))
+                    throw new InvalidDataException("uTP MSE handshake rejected");
+            }
+            else if (!await WriteAndReadHandshakeAsync(stream, ct))
+            {
+                throw new InvalidDataException("uTP handshake rejected");
+            }
+
+            ErrorLogger.LogMessage($"[PeerConnection] µTP connected {PeerIp}:{PeerPort}", "INFO");
+            return stream;
+        }
+        catch
+        {
+            try { conn.Dispose(); } catch { }
+            return null;
+        }
+    }
+
+    private byte[] BuildHandshake()
+    {
+        return new HandshakeMessage { InfoHash = _infoHash, PeerId = _peerId }.Encode();
+    }
+
+    private async Task WriteHandshakeAsync(Stream stream, CancellationToken ct)
+    {
+        byte[] handshakeData = BuildHandshake();
+        await stream.WriteAsync(handshakeData, ct);
+        await stream.FlushAsync(ct);
+    }
+
+    private async Task<bool> WriteAndReadHandshakeAsync(Stream stream, CancellationToken ct)
+    {
+        await WriteHandshakeAsync(stream, ct);
+        return await ReadPeerHandshakeAsync(stream, ct);
+    }
+
+    private async Task<bool> ReadPeerHandshakeAsync(Stream stream, CancellationToken ct)
+    {
+        byte[] responseData = new byte[68];
+        int bytesRead = 0;
+        using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        handshakeCts.CancelAfter(TimeSpan.FromSeconds(8));
+        while (bytesRead < 68)
+        {
+            int read = await stream.ReadAsync(responseData.AsMemory(bytesRead, 68 - bytesRead), handshakeCts.Token);
+            if (read == 0)
+                return false;
+            bytesRead += read;
+        }
+
+        var response = HandshakeMessage.Decode(responseData);
+        return response != null && response.InfoHash.AsSpan().SequenceEqual(_infoHash);
+    }
+
+    private static async Task<bool> ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)
+    {
+        int readTotal = 0;
+        while (readTotal < buffer.Length)
+        {
+            int n = await stream.ReadAsync(buffer.AsMemory(readTotal, buffer.Length - readTotal), ct);
+            if (n == 0)
+                return false;
+            readTotal += n;
+        }
+        return true;
+    }
+
+    private void HandleExtended(byte[] messageData)
+    {
+        if (messageData.Length < 2)
+            return;
+        byte extensionId = messageData[1];
+        var payload = new byte[messageData.Length - 2];
+        Buffer.BlockCopy(messageData, 2, payload, 0, payload.Length);
+
+        try
+        {
+            if (BencodeParser.Parse(payload) is not Dictionary<string, object?> dict)
+                return;
+
+            if (extensionId == 0)
+            {
+                if (dict.TryGetValue("m", out var mObj) && mObj is Dictionary<string, object?> methods
+                    && methods.TryGetValue("ut_pex", out var idObj) && idObj is long id && id > 0 && id < 256)
+                {
+                    RemotePexId = (byte)id;
+                }
+                return;
+            }
+
+            if (RemotePexId == 0 || extensionId != RemotePexId)
+                return;
+            if (!dict.TryGetValue("added", out var addedObj) || addedObj is not byte[] added)
+                return;
+
+            var peers = new List<PeerInfo>();
+            for (int i = 0; i + 6 <= added.Length; i += 6)
+            {
+                var ip = new IPAddress(added.AsSpan(i, 4));
+                int port = (added[i + 4] << 8) | added[i + 5];
+                if (port > 0)
+                    peers.Add(new PeerInfo { IP = ip.ToString(), Port = port });
+            }
+            if (peers.Count > 0)
+                PexPeers?.Invoke(peers);
+        }
+        catch
+        {
+            // Ignore a malformed extension payload.
+        }
+    }
+
+    private async Task SendExtendedAsync(byte extensionId, byte[] payload)
+    {
+        var message = new byte[2 + payload.Length];
+        message[0] = 20;
+        message[1] = extensionId;
+        Buffer.BlockCopy(payload, 0, message, 2, payload.Length);
+        await SendPayloadAsync(message);
+    }
+
+    private async Task SendPayloadAsync(byte[] payload)
+    {
+        if (!IsConnected || _stream == null)
+            return;
+        await _sendLock.WaitAsync();
+        try
+        {
+            if (!IsConnected || _stream == null)
+                return;
+            byte[] length = new byte[4];
+            length[0] = (byte)(payload.Length >> 24);
+            length[1] = (byte)(payload.Length >> 16);
+            length[2] = (byte)(payload.Length >> 8);
+            length[3] = (byte)payload.Length;
+            await _stream.WriteAsync(length);
+            await _stream.WriteAsync(payload);
+            await _stream.FlushAsync();
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or InvalidOperationException)
+        {
+            Disconnect();
+        }
+        finally
+        {
+            _sendLock.Release();
         }
     }
 
@@ -220,11 +424,9 @@ public class PeerConnection : IDisposable
     {
         while (!ct.IsCancellationRequested && IsConnected)
         {
-            // Read message length (4 bytes, big-endian)
             byte[] lengthBytes = new byte[4];
-            int bytesRead = await _stream!.ReadAsync(lengthBytes, 0, 4, ct);
-            if (bytesRead == 0)
-                return; // Peer closed connection gracefully
+            if (!await ReadExactAsync(_stream!, lengthBytes, ct))
+                return;
 
             int messageLength = (lengthBytes[0] << 24) | (lengthBytes[1] << 16) | (lengthBytes[2] << 8) | lengthBytes[3];
 
@@ -236,23 +438,21 @@ public class PeerConnection : IDisposable
             if (messageLength > 2 * 1024 * 1024) // 2 MB max (block = 16KB + overhead)
                 return;
 
-            // Read message payload
             byte[] messageData = new byte[messageLength];
-            bytesRead = 0;
-            while (bytesRead < messageLength)
+            if (!await ReadExactAsync(_stream, messageData, ct))
+                return;
+
+            if (messageData[0] == 20)
             {
-                int read = await _stream.ReadAsync(messageData, bytesRead, messageLength - bytesRead, ct);
-                if (read == 0)
-                    return; // Peer closed connection
-                bytesRead += read;
+                HandleExtended(messageData);
+                continue;
             }
 
-            // Parse and handle message
             var message = PeerMessage.Decode(messageData);
+            if (message is PieceMessage piece)
+                Interlocked.Add(ref BytesDownloaded, piece.Block.Length);
             if (message != null)
-            {
                 HandleMessage(message);
-            }
         }
     }
 
@@ -345,6 +545,76 @@ public class PeerConnection : IDisposable
         {
             _sendLock.Release();
         }
+    }
+
+    public async Task SendBitfieldAsync(BitField bitfield)
+    {
+        await SendMessageAsync(new BitfieldMessage { Bitfield = bitfield.ToBytes() });
+    }
+
+    public async Task SendHaveAsync(int pieceIndex)
+    {
+        await SendMessageAsync(new HaveMessage { PieceIndex = pieceIndex });
+    }
+
+    public async Task SendPieceAsync(int index, int begin, byte[] block)
+    {
+        await SendMessageAsync(new PieceMessage { Index = index, Begin = begin, Block = block });
+        Interlocked.Add(ref BytesUploaded, block.Length);
+    }
+
+    public async Task SendChokeAsync()
+    {
+        await SendMessageAsync(new ChokeMessage());
+        AmChoking = true;
+    }
+
+    public async Task SendUnchokeAsync()
+    {
+        await SendMessageAsync(new UnchokeMessage());
+        AmChoking = false;
+    }
+
+    public async Task SendNotInterestedAsync()
+    {
+        await SendMessageAsync(new NotInterestedMessage());
+        AmInterested = false;
+    }
+
+    public async Task SendExtendedHandshakeAsync(int listenPort, bool allowPex)
+    {
+        var message = new Dictionary<string, object?>();
+        if (allowPex)
+            message["m"] = new Dictionary<string, object?> { ["ut_pex"] = 1 };
+        message["p"] = listenPort;
+        message["v"] = "RUSKTorrent 1.0";
+        await SendExtendedAsync(0, BencodeParser.Encode(message));
+    }
+
+    public async Task SendPexAsync(IReadOnlyList<PeerInfo> added)
+    {
+        if (RemotePexId == 0 || added.Count == 0)
+            return;
+
+        var compact = new byte[added.Count * 6];
+        var flags = new byte[added.Count];
+        for (int i = 0; i < added.Count; i++)
+        {
+            var ip = IPAddress.Parse(added[i].IP).GetAddressBytes();
+            if (ip.Length != 4)
+                continue;
+            Buffer.BlockCopy(ip, 0, compact, i * 6, 4);
+            compact[i * 6 + 4] = (byte)(added[i].Port >> 8);
+            compact[i * 6 + 5] = (byte)added[i].Port;
+            flags[i] = 0x01; // encryption preferred
+        }
+
+        var payload = BencodeParser.Encode(new Dictionary<string, object?>
+        {
+            ["added"] = compact,
+            ["added.f"] = flags
+        });
+        await SendExtendedAsync(RemotePexId, payload);
     }
 
     /// <summary>

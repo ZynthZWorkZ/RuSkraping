@@ -92,7 +92,10 @@ public class TrackerClient
     /// <summary>
     /// Announces to ALL trackers IN PARALLEL and combines peer lists from all successful responses.
     /// </summary>
-    public async Task<TrackerResponse> AnnounceAsync(long uploaded, long downloaded, long left, TrackerEvent eventType = TrackerEvent.Started)
+    public async Task<TrackerResponse> AnnounceAsync(
+        long uploaded, long downloaded, long left,
+        TrackerEvent eventType = TrackerEvent.Started,
+        Action<List<PeerInfo>>? onNewPeers = null)
     {
         if (_metadata.Trackers.Count == 0)
         {
@@ -142,6 +145,7 @@ public class TrackerClient
                     return; // Unknown protocol
                 }
 
+                List<PeerInfo> added = new();
                 lock (lockObj)
                 {
                     successfulTrackers++;
@@ -150,11 +154,21 @@ public class TrackerClient
                         if (!allPeers.Any(p => p.IP == peer.IP && p.Port == peer.Port))
                         {
                             allPeers.Add(peer);
+                            added.Add(peer);
                         }
                     }
                     if (peers.Count > 0)
                     {
                         ErrorLogger.LogMessage($"[TrackerClient] {trackerUrl} → {peers.Count} peers (total: {allPeers.Count})", "INFO");
+                    }
+                }
+
+                if (added.Count > 0 && onNewPeers != null)
+                {
+                    try { onNewPeers(added); }
+                    catch (Exception callbackEx)
+                    {
+                        ErrorLogger.LogMessage($"[TrackerClient] Peer callback failed: {callbackEx.Message}", "WARN");
                     }
                 }
             }

@@ -16,6 +16,7 @@ public class Piece
     public byte[] Hash { get; }
     public List<Block> Blocks { get; }
     public bool IsComplete => Blocks.All(b => b.IsReceived);
+    public bool HasAnyReceived => Blocks.Any(b => b.IsReceived);
     public bool IsVerified { get; private set; }
 
     /// <summary>
@@ -133,6 +134,31 @@ public class Piece
 
             IsVerified = computedHash.SequenceEqual(Hash);
             return IsVerified;
+        }
+    }
+
+    /// <summary>
+    /// Hashes bytes already on disk. A match marks the piece verified and claimed,
+    /// so it will not be downloaded or written again.
+    /// </summary>
+    public bool AcceptIfHashMatches(byte[] data)
+    {
+        if (data.LongLength != Length)
+            return false;
+
+        lock (_lock)
+        {
+            if (IsVerified)
+                return true;
+
+            using var sha1 = System.Security.Cryptography.SHA1.Create();
+            byte[] computedHash = sha1.ComputeHash(data);
+            if (!computedHash.AsSpan().SequenceEqual(Hash))
+                return false;
+
+            IsVerified = true;
+            Interlocked.Exchange(ref _writtenToDisk, 1);
+            return true;
         }
     }
 

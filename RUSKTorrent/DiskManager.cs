@@ -123,6 +123,70 @@ public class DiskManager : IDisposable
     }
 
     /// <summary>
+    /// Reads a piece only when every byte of it is already in the save folder.
+    /// Returns null when a file is missing or shorter than this piece needs.
+    /// </summary>
+    public byte[]? TryReadCompletePiece(int pieceIndex)
+    {
+        _readLock.Wait();
+        try
+        {
+            long pieceLength = CalculatePieceLength(pieceIndex);
+            if (pieceLength <= 0 || pieceLength > int.MaxValue)
+                return null;
+
+            long pieceOffset = (long)pieceIndex * _metadata.PieceLength;
+            byte[] buffer = new byte[pieceLength];
+            long covered = 0;
+
+            foreach (var file in _metadata.Files)
+            {
+                long pieceEnd = pieceOffset + pieceLength;
+                long fileEnd = file.Offset + file.Length;
+                if (pieceOffset >= fileEnd || pieceEnd <= file.Offset)
+                    continue;
+
+                long fileReadOffset = Math.Max(0, pieceOffset - file.Offset);
+                long pieceWriteOffset = Math.Max(0, file.Offset - pieceOffset);
+                long bytesToRead = Math.Min(file.Length - fileReadOffset, pieceLength - pieceWriteOffset);
+                if (bytesToRead <= 0)
+                    continue;
+
+                string filePath = Path.Combine(_downloadPath, file.Path);
+                if (!File.Exists(filePath))
+                    return null;
+
+                var info = new FileInfo(filePath);
+                if (info.Length < fileReadOffset + bytesToRead)
+                    return null;
+
+                using var fileStream = new FileStream(
+                    filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                fileStream.Seek(fileReadOffset, SeekOrigin.Begin);
+
+                int read = 0;
+                int need = (int)bytesToRead;
+                int dest = (int)pieceWriteOffset;
+                while (read < need)
+                {
+                    int n = fileStream.Read(buffer, dest + read, need - read);
+                    if (n <= 0)
+                        return null;
+                    read += n;
+                }
+
+                covered += bytesToRead;
+            }
+
+            return covered == pieceLength ? buffer : null;
+        }
+        finally
+        {
+            _readLock.Release();
+        }
+    }
+
+    /// <summary>
     /// Reads a piece from disk (for verification or seeding).
     /// </summary>
     public async Task<byte[]> ReadPieceAsync(int pieceIndex)

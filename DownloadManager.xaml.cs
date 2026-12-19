@@ -21,6 +21,8 @@ public partial class DownloadManager : UserControl
     public event EventHandler? ShowRequested;
     private ObservableCollection<TorrentDownload> _torrents;
     private TorrentEngine _torrentEngine;
+    private readonly HashSet<string> _completedNotices = new(StringComparer.OrdinalIgnoreCase);
+    private System.Windows.Forms.NotifyIcon? _notifyIcon;
 
     public DownloadManager()
     {
@@ -104,6 +106,12 @@ public partial class DownloadManager : UserControl
     public void Shutdown()
     {
         _torrentEngine?.Dispose();
+        if (_notifyIcon != null)
+        {
+            _notifyIcon.Visible = false;
+            _notifyIcon.Dispose();
+            _notifyIcon = null;
+        }
     }
 
     private void RequestShow() => ShowRequested?.Invoke(this, EventArgs.Empty);
@@ -115,8 +123,10 @@ public partial class DownloadManager : UserControl
         Dispatcher.Invoke(() =>
         {
             _torrents.Add(torrent);
-            StatusText.Text = $"Added: {torrent.Name}";
+            TorrentsListView.SelectedItem = torrent;
+            TorrentsListView.ScrollIntoView(torrent);
             UpdateEmptyState();
+            RefreshActionButtons();
         });
     }
 
@@ -125,9 +135,11 @@ public partial class DownloadManager : UserControl
         Dispatcher.Invoke(() =>
         {
             _torrents.Remove(torrent);
+            _completedNotices.Remove(torrent.InfoHash);
             StatusText.Text = $"Removed: {torrent.Name}";
             UpdateEmptyState();
             UpdateQueueStatus();
+            RefreshActionButtons();
         });
     }
 
@@ -138,11 +150,13 @@ public partial class DownloadManager : UserControl
             // Find the torrent in the collection and update it
             var existingTorrent = _torrents.FirstOrDefault(t => t.InfoHash == torrent.InfoHash);
             if (existingTorrent != null)
-            {
-                // The observable properties should automatically update the UI
-                StatusText.Text = $"Updated: {torrent.Name} - {torrent.StateText} - {torrent.ProgressFormatted}";
-            }
+                StatusText.Text = Describe(existingTorrent);
+
+            if (torrent.State == TorrentState.Seeding && _completedNotices.Add(torrent.InfoHash))
+                ShowCompletedBalloon(torrent);
+
             UpdateQueueStatus();
+            RefreshActionButtons();
         });
     }
 
@@ -152,10 +166,12 @@ public partial class DownloadManager : UserControl
     private void UpdateQueueStatus()
     {
         int downloading = _torrents.Count(t => t.State == TorrentState.Downloading);
+        int checking = _torrents.Count(t => t.State == TorrentState.Checking);
         int queued = _torrents.Count(t => t.State == TorrentState.QueuedForDownload);
         int seeding = _torrents.Count(t => t.State == TorrentState.Seeding);
 
         var parts = new System.Collections.Generic.List<string>();
+        if (checking > 0) parts.Add($"{checking} checking");
         if (downloading > 0) parts.Add($"{downloading} downloading");
         if (queued > 0) parts.Add($"{queued} queued");
         if (seeding > 0) parts.Add($"{seeding} seeding");
@@ -221,9 +237,10 @@ public partial class DownloadManager : UserControl
                     ErrorLogger.LogMessage($"[DownloadManager] User confirmed add. Save path: {savePath}", "INFO");
 
                     var torrent = await _torrentEngine.AddTorrentFromMetadataAsync(metadata, savePath);
-                    ErrorLogger.LogMessage($"[DownloadManager] Torrent added: {torrent.Name}", "INFO");
+                    await _torrentEngine.StartTorrentAsync(torrent);
+                    ErrorLogger.LogMessage($"[DownloadManager] Torrent added and started: {torrent.Name}", "INFO");
 
-                    StatusText.Text = $"Added: {torrent.Name} — click Start to begin downloading";
+                    StatusText.Text = $"Downloading: {torrent.Name}";
                 }
                 else
                 {
@@ -296,72 +313,91 @@ public partial class DownloadManager : UserControl
     private async void StartButton_Click(object sender, RoutedEventArgs e)
     {
         if (TorrentsListView.SelectedItem is TorrentDownload torrent)
+            await StartTorrentCoreAsync(torrent);
+        else
+            MessageBox.Show("Please select a torrent first.", "No Selection",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private async void RowActionButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button button || button.DataContext is not TorrentDownload torrent)
+            return;
+
+        e.Handled = true;
+        TorrentsListView.SelectedItem = torrent;
+
+        if (torrent.State is TorrentState.Downloading or TorrentState.Checking)
         {
             try
             {
-                StartButton.IsEnabled = false;
-                
-                ErrorLogger.LogMessage($"[DownloadManager] User clicked Start for torrent: {torrent.Name}", "INFO");
-
-                // If no save path was set (e.g. legacy add or magnet), prompt now
-                if (string.IsNullOrWhiteSpace(torrent.SavePath) || !IsPathReasonable(torrent.SavePath))
-                {
-                    string initialPath;
-                    try
-                    {
-                        initialPath = System.IO.Path.Combine(
-                            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-                        if (!System.IO.Directory.Exists(initialPath))
-                            initialPath = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-                    }
-                    catch
-                    {
-                        initialPath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                    }
-                    
-                    var folderDialog = new System.Windows.Forms.FolderBrowserDialog
-                    {
-                        Description = $"Choose where to save: {torrent.Name}",
-                        ShowNewFolderButton = true,
-                        SelectedPath = initialPath
-                    };
-
-                    ErrorLogger.LogMessage($"[DownloadManager] Showing folder browser dialog...", "INFO");
-                    var dialogResult = folderDialog.ShowDialog();
-                    
-                    if (dialogResult != System.Windows.Forms.DialogResult.OK)
-                    {
-                        ErrorLogger.LogMessage("[DownloadManager] User cancelled save location dialog", "INFO");
-                        StatusText.Text = "Download cancelled - no save location selected";
-                        return;
-                    }
-
-                    string savePath = System.IO.Path.Combine(folderDialog.SelectedPath, SanitizeFolderName(torrent.Name));
-                    torrent.SavePath = savePath;
-                    ErrorLogger.LogMessage($"[DownloadManager] Save path set: {savePath}", "INFO");
-                }
-
-                ErrorLogger.LogMessage($"[DownloadManager] Starting download to: {torrent.SavePath}", "INFO");
-                StatusText.Text = $"Starting download: {torrent.Name}...";
-                await _torrentEngine.StartTorrentAsync(torrent);
-                StatusText.Text = $"Downloading: {torrent.Name}";
+                await _torrentEngine.PauseTorrentAsync(torrent);
+                StatusText.Text = $"Paused: {torrent.Name}";
             }
             catch (Exception ex)
             {
-                ErrorLogger.LogException(ex, "[DownloadManager] StartButton_Click");
-                MessageBox.Show($"Failed to start torrent:\n\n{ex.Message}\n\nCheck errors.log for details.", "Error", 
+                MessageBox.Show($"Failed to pause torrent:\n{ex.Message}", "Error",
                     MessageBoxButton.OK, MessageBoxImage.Error);
-                StatusText.Text = $"Error starting download";
             }
-            finally
-            {
-                StartButton.IsEnabled = true;
-            }
+            return;
         }
-        else
+
+        if (torrent.State is TorrentState.Stopped or TorrentState.Paused or TorrentState.Error)
+            await StartTorrentCoreAsync(torrent);
+    }
+
+    private async Task StartTorrentCoreAsync(TorrentDownload torrent)
+    {
+        try
         {
-            MessageBox.Show("Please select a torrent first.", "No Selection", 
-                MessageBoxButton.OK, MessageBoxImage.Information);
+            StartButton.IsEnabled = false;
+            ErrorLogger.LogMessage($"[DownloadManager] Starting torrent: {torrent.Name}", "INFO");
+
+            if (string.IsNullOrWhiteSpace(torrent.SavePath) || !IsPathReasonable(torrent.SavePath))
+            {
+                string initialPath;
+                try
+                {
+                    initialPath = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                    if (!Directory.Exists(initialPath))
+                        initialPath = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                }
+                catch
+                {
+                    initialPath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                }
+
+                var folderDialog = new System.Windows.Forms.FolderBrowserDialog
+                {
+                    Description = $"Choose where to save: {torrent.Name}",
+                    ShowNewFolderButton = true,
+                    SelectedPath = initialPath
+                };
+
+                if (folderDialog.ShowDialog() != System.Windows.Forms.DialogResult.OK)
+                {
+                    StatusText.Text = "Download cancelled - no save location selected";
+                    return;
+                }
+
+                torrent.SavePath = Path.Combine(folderDialog.SelectedPath, SanitizeFolderName(torrent.Name));
+            }
+
+            StatusText.Text = $"Starting download: {torrent.Name}...";
+            await _torrentEngine.StartTorrentAsync(torrent);
+            StatusText.Text = Describe(torrent);
+        }
+        catch (Exception ex)
+        {
+            ErrorLogger.LogException(ex, "[DownloadManager] StartTorrentCoreAsync");
+            MessageBox.Show($"Failed to start torrent:\n\n{ex.Message}\n\nCheck errors.log for details.", "Error",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            StatusText.Text = "Error starting download";
+        }
+        finally
+        {
+            RefreshActionButtons();
         }
     }
 
@@ -517,13 +553,76 @@ public partial class DownloadManager : UserControl
 
     private void TorrentsListView_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
-        bool hasSelection = TorrentsListView.SelectedItem != null;
-        
-        StartButton.IsEnabled = hasSelection;
-        PauseButton.IsEnabled = hasSelection;
-        StopButton.IsEnabled = hasSelection;
-        RemoveButton.IsEnabled = hasSelection;
-        ViewDetailsButton.IsEnabled = hasSelection;
+        RefreshActionButtons();
+    }
+
+    private void RefreshActionButtons()
+    {
+        bool canStartAny = _torrents.Any(CanStart);
+        StartAllButton.IsEnabled = canStartAny;
+
+        if (TorrentsListView.SelectedItem is not TorrentDownload torrent)
+        {
+            StartButton.IsEnabled = false;
+            PauseButton.IsEnabled = false;
+            StopButton.IsEnabled = false;
+            RemoveButton.IsEnabled = false;
+            ViewDetailsButton.IsEnabled = false;
+            StartButtonLabel.Text = "Start";
+            return;
+        }
+
+        bool active = torrent.State is TorrentState.Downloading or TorrentState.Checking or TorrentState.QueuedForDownload;
+        StartButton.IsEnabled = CanStart(torrent);
+        PauseButton.IsEnabled = active;
+        StopButton.IsEnabled = active || torrent.State is TorrentState.Paused or TorrentState.Seeding;
+        RemoveButton.IsEnabled = true;
+        ViewDetailsButton.IsEnabled = true;
+        StartButtonLabel.Text = torrent.State == TorrentState.Paused ? "Resume"
+            : torrent.State == TorrentState.Error ? "Retry"
+            : "Start";
+    }
+
+    private static bool CanStart(TorrentDownload torrent) =>
+        torrent.State is TorrentState.Stopped or TorrentState.Paused or TorrentState.Error;
+
+    private static string Describe(TorrentDownload torrent)
+    {
+        if (!string.IsNullOrEmpty(torrent.ActivityText))
+            return torrent.ActivityText;
+
+        return torrent.State switch
+        {
+        TorrentState.Checking => $"Checking existing files · {torrent.Name}",
+        TorrentState.Downloading => $"Downloading {torrent.Name} · {torrent.ProgressFormatted}",
+        TorrentState.QueuedForDownload => $"Queued {torrent.Name}",
+        TorrentState.Paused => $"Paused {torrent.Name}",
+        TorrentState.Seeding => $"Finished {torrent.Name}",
+        TorrentState.Error => $"Download failed: {torrent.Name}",
+        _ => torrent.Name
+        };
+    }
+
+    private void ShowCompletedBalloon(TorrentDownload torrent)
+    {
+        try
+        {
+            _notifyIcon ??= new System.Windows.Forms.NotifyIcon
+            {
+                Icon = System.Drawing.SystemIcons.Application,
+                Visible = true,
+                Text = "RuSkraping"
+            };
+
+            _notifyIcon.BalloonTipTitle = "Download complete";
+            _notifyIcon.BalloonTipText = torrent.Name;
+            _notifyIcon.BalloonTipIcon = System.Windows.Forms.ToolTipIcon.Info;
+            _notifyIcon.ShowBalloonTip(6000);
+        }
+        catch (Exception ex)
+        {
+            ErrorLogger.LogException(ex, "ShowCompletedBalloon");
+        }
     }
 
     private void TorrentsListView_MouseDoubleClick(object sender, MouseButtonEventArgs e)
@@ -616,7 +715,8 @@ public partial class DownloadManager : UserControl
             {
                 string savePath = System.IO.Path.Combine(preview.ChosenSavePath, SanitizeFolderName(metadata.Name));
                 var torrent = await _torrentEngine.AddTorrentFromMetadataAsync(metadata, savePath);
-                StatusText.Text = $"Added: {torrent.Name} — click Start to begin downloading";
+                await _torrentEngine.StartTorrentAsync(torrent);
+                StatusText.Text = $"Downloading: {torrent.Name}";
             }
             else
             {
